@@ -1,0 +1,24 @@
+name: Owner acceptance offline
+on:
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  owner-acceptance:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Run isolated owner acceptance
+        env:
+          AION_TEST_REPORT_DIR: ${{ runner.temp }}/aion-owner-reports
+        run: bash scripts/owner_acceptance_test.sh --local-revision --offline
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: owner-acceptance-report
+          path: ${{ runner.temp }}/aion-owner-reports
