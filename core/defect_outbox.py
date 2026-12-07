@@ -44,6 +44,9 @@ def utc_now():
 
 
 def revision(root: Path) -> str:
+    # Never attribute locally modified tracked code to an unchanged commit.
+    subprocess.run(["git", "diff", "--quiet", "HEAD", "--"], cwd=root,
+                   timeout=3, stderr=subprocess.DEVNULL, check=True)
     value = subprocess.check_output(
         ["git", "rev-parse", "HEAD"], cwd=root, timeout=3,
         stderr=subprocess.DEVNULL, text=True,
