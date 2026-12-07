@@ -47,6 +47,7 @@ for test_file in \
   tests/harness/test_agents_sdk_import_contract.py \
   tests/harness/test_chat_ingestion.py \
   tests/harness/test_verification_pipeline.py \
+  tests/harness/test_reasoning_evidence_gates.py \
   tests/harness/test_verification_integrity.py \
   tests/harness/test_evidence_collector.py \
   tests/harness/test_evidence_candidate_bundle.py \
