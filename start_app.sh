@@ -31,6 +31,12 @@ else
     exit 3
 fi
 
+# Fail before opening the HTTP port if runtime configuration cannot be read.
+"$PYTHON_BIN" - <<'PY'
+from core.truth import get_execution_limits
+get_execution_limits()
+PY
+
 # Check provider configuration locally without making a paid or live API call.
 "$PYTHON_BIN" - <<'PY'
 from core.llm import llm_status
