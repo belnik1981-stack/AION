@@ -10,11 +10,14 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
       - name: Run isolated owner acceptance
         env:
+          AION_EXPECTED_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
           AION_TEST_REPORT_DIR: ${{ runner.temp }}/aion-owner-reports
         run: bash scripts/owner_acceptance_test.sh --local-revision --offline
       - uses: actions/upload-artifact@v4
