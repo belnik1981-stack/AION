@@ -1,12 +1,14 @@
 import html
 import hashlib
 import json
+import re
 import urllib.parse
 from http.server import HTTPServer, BaseHTTPRequestHandler
 from pathlib import Path
 
 from core.truth import get_execution_limits
 from core.engine import load_state, run_cycle
+from core.runtime_budget import RuntimeLimitError
 from core.pipeline import run_pipeline
 from storage.atomic_json import atomic_write_json, load_json
 from storage.atomic_json import JsonStorageError
@@ -23,6 +25,8 @@ ROOT = Path(__file__).resolve().parent
 INSTANCE_ID = hashlib.sha256(str(ROOT.resolve()).encode("utf-8")).hexdigest()[:16]
 DATA_ID = hashlib.sha256(str(runtime_root(ROOT).resolve()).encode("utf-8")).hexdigest()[:16]
 PIPELINE_STATE_FILE = runtime_root(ROOT) / "pipeline_state.json"
+# The loopback HTTPServer serializes requests. Keep only the latest redacted receipt.
+LAST_CYCLE_RECEIPT = None
 
 HTML_TEMPLATE = """<!DOCTYPE html>
 <html lang="ru">
@@ -44,29 +48,34 @@ HTML_TEMPLATE = """<!DOCTYPE html>
 </head>
 <body>
     <h2>AION Control Panel</h2>
+    <p id="wait-status" role="status" hidden>Выполняется запрос…</p>
+    <script src="/ui.js" defer></script>
     {{RUN_STATUS}}
 
     <div class="card">
-        <h3>[CONTROL — single model / single cycle]</h3>
+        <h3>Вопрос</h3>
         <form action="/run" method="POST">
-            <textarea name="user_prompt" placeholder="Напишите вопрос для AION..."></textarea>
+            <textarea name="user_prompt" placeholder="Напишите вопрос для AION...">{{RETRY_PROMPT}}</textarea>
             <button type="submit">Задать вопрос</button>
         </form>
     </div>
     {{LAST_ANSWER}}
 
-    <div class="card">
-        <h3>[AION PIPELINE — multi-model role rotation when AION_MODELS is set]</h3>
+    <details class="card"{{PIPELINE_OPEN}}>
+        <summary>Сравнение моделей (pipeline)</summary>
         <form action="/pipeline" method="POST">
             <textarea name="user_prompt" placeholder="Один запрос для сравнения нескольких моделей и ротации ролей..."></textarea>
             <button type="submit" class="pipeline-btn">Запустить сравнительный pipeline</button>
         </form>
-    </div>
+        {{PIPELINE_ANSWER}}
+    </details>
 
+    <details class="card"><summary>Техническая диагностика и история</summary>
     <div class="card"><h3>[CURRENT STATE / LAST RESPONSE — single cycle]</h3><pre>{{STATE}}</pre></div>
-    <div class="card"><h3>[LAST PIPELINE RESULT]</h3><pre>{{PIPELINE_STATE}}</pre></div>
     <div class="card"><h3>[OPERATIONAL MEMORY]</h3><pre>{{SESSION_STATE}}</pre></div>
+    <div class="card"><h3>[LAST PIPELINE RESULT]</h3><pre>{{PIPELINE_STATE}}</pre></div>
     <div class="card"><h3>[EXECUTION LIMITS]</h3><pre>{{LIMITS}}</pre></div>
+    </details>
 </body>
 </html>
 """
@@ -98,51 +107,93 @@ def _safe_display(loader, stage: str) -> dict:
         return _safe_runtime_error(stage)
 
 
-def render_home(run_status: str = "") -> str:
+UI_JS = """document.querySelectorAll('form').forEach(form => {
+  form.addEventListener('submit', () => {
+    document.getElementById('wait-status').hidden = false;
+    const button = form.querySelector('button[type=submit]');
+    if (button) button.disabled = true;
+  });
+});
+window.addEventListener('pageshow', () => {
+  document.getElementById('wait-status').hidden = true;
+  document.querySelectorAll('button[type=submit]').forEach(button => button.disabled = false);
+});
+"""
+
+
+def _cycle_receipt(prompt: str, result=None, error: str = "") -> dict:
+    safe = _safe_display(lambda: {"prompt": prompt, "result": result or {}}, "receipt")
+    if safe.get("status") == "error":
+        return {"prompt": "", "error": "Не удалось безопасно показать результат."}
+    value = safe.get("result", {})
+    answer = value.get("last_answer") if isinstance(value, dict) else None
+    if not error and (not isinstance(answer, str) or not answer.strip()
+                      or value.get("status") not in {"idle", "ok"}):
+        error = "Ответ отсутствует или не завершён."
+    return {"prompt": safe.get("prompt", ""), "answer": answer if not error else "",
+            "error": error}
+
+
+def render_home(run_status: str = "", *, pipeline_open: bool = False) -> str:
     limits = json.dumps(get_execution_limits(), indent=2, ensure_ascii=False)
     state_data = _safe_display(load_state, "state_load")
     state = json.dumps(state_data, indent=2, ensure_ascii=False)
-    pipeline_state = json.dumps(
-        _safe_display(load_pipeline_state, "pipeline_state_load"),
-        indent=2,
-        ensure_ascii=False,
-    )
+    pipeline_data = _safe_display(load_pipeline_state, "pipeline_state_load")
+    pipeline_state = json.dumps(pipeline_data, indent=2, ensure_ascii=False)
+    pipeline_answer = ""
+    if pipeline_data:
+        answer = pipeline_data.get("final_answer")
+        if pipeline_data.get("status") == "ok" and isinstance(answer, str) and answer.strip():
+            pipeline_answer = "<h3>Результат сравнения</h3><pre>" + html.escape(answer) + "</pre>"
+        else:
+            pipeline_answer = "<p role=\"alert\">Сравнение не завершено. Подробности в диагностике.</p>"
     session_data = _safe_display(lambda: session_snapshot(limit=5), "session_load")
     session_state = json.dumps(session_data, indent=2, ensure_ascii=False)
     last_answer = ""
-    if isinstance(state_data, dict) and state_data.get("last_answer"):
-        prompt = str(state_data.get("last_user_prompt", ""))
-        answer = str(state_data["last_answer"])
-        task_id = ""
-        if isinstance(session_data, dict):
-            for task in session_data.get("tasks", []):
-                if (task.get("kind") == "cycle" and task.get("status") == "completed"
-                        and task.get("prompt") == prompt
-                        and isinstance(task.get("result"), dict)
-                        and task["result"].get("last_answer") == answer):
-                    task_id = str(task["id"])
-                    break
+    retry_prompt = ""
+    tasks = session_data.get("tasks", []) if isinstance(session_data, dict) else []
+    latest = next((task for task in tasks if task.get("kind") == "cycle"), None)
+    receipt = LAST_CYCLE_RECEIPT
+    task_id = ""
+    if receipt is None and latest:
+        task_id = str(latest.get("id", ""))
+        result = latest.get("result") or {}
+        error = "" if latest.get("status") == "completed" else (
+            "Запрос не завершён. Повторите при необходимости.")
+        receipt = _cycle_receipt(str(latest.get("prompt", "")), result, error)
+    elif receipt is None and state_data.get("last_answer"):
+        receipt = _cycle_receipt(str(state_data.get("last_user_prompt", "")), state_data)
+    elif receipt and latest and latest.get("prompt") == receipt.get("prompt"):
+        result = latest.get("result") or {}
+        if receipt.get("answer") and result.get("last_answer") == receipt["answer"]:
+            task_id = str(latest.get("id", ""))
+    if receipt:
+        prompt = str(receipt.get("prompt", ""))
+        error = receipt.get("error", "")
+        if error:
+            retry_prompt = prompt
         last_answer = (
-            '<div class="card"><h3>Последний сохранённый ответ</h3>'
-            '<p>После перезапуска сравните вопрос, ответ и ID записи.</p>'
+            '<div class="card"><h3>Результат последнего запроса</h3>'
             '<p>Вопрос:</p><pre>' + html.escape(prompt) + '</pre>'
-            '<p>Ответ:</p><pre>' + html.escape(answer) + '</pre>'
-            '<p>ID записи памяти: ' + html.escape(task_id or "нет подтверждённой записи")
-            + '</p></div>'
+            + ('<p role="alert">' + html.escape(error) + '</p>' if error else
+               '<p>Ответ:</p><pre>' + html.escape(receipt.get("answer", "")) + '</pre>')
+            + ('<p>ID записи памяти: ' + html.escape(task_id) + '</p>' if task_id else '')
+            + '</div>'
         )
     notice = (
         '<div class="card" role="status">' + html.escape(run_status) + '</div>'
         if run_status else ""
     )
-    return (
-        HTML_TEMPLATE
-        .replace("{{RUN_STATUS}}", notice)
-        .replace("{{LAST_ANSWER}}", last_answer)
-        .replace("{{LIMITS}}", html.escape(limits))
-        .replace("{{STATE}}", html.escape(state))
-        .replace("{{PIPELINE_STATE}}", html.escape(pipeline_state))
-        .replace("{{SESSION_STATE}}", html.escape(session_state))
-    )
+    values = {
+        "RUN_STATUS": notice, "LAST_ANSWER": last_answer,
+        "RETRY_PROMPT": html.escape(retry_prompt), "LIMITS": html.escape(limits),
+        "STATE": html.escape(state), "PIPELINE_STATE": html.escape(pipeline_state),
+        "SESSION_STATE": html.escape(session_state),
+        "PIPELINE_ANSWER": pipeline_answer, "PIPELINE_OPEN": " open" if pipeline_open else "",
+    }
+    # One pass: untrusted text containing a template marker stays literal.
+    return re.sub(r"\{\{([A-Z_]+)\}\}", lambda m: values.get(m[1], m[0]), HTML_TEMPLATE)
+
 
 
 class AionHandler(BaseHTTPRequestHandler):
@@ -159,49 +210,70 @@ class AionHandler(BaseHTTPRequestHandler):
         return urllib.parse.parse_qs(post_data)
 
     def do_GET(self):
+        if self.path == "/ui.js":
+            self.send_response(200)
+            self.send_header("Content-Type", "application/javascript; charset=utf-8")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.end_headers()
+            self.wfile.write(UI_JS.encode("utf-8"))
+            return
         if self.path in ["/", "/index.html", "/?cycle_ok=1", "/?cycle_error=1",
                          "/?cycle_error=401", "/?cycle_error=429",
-                         "/?cycle_error=truncated"]:
+                         "/?cycle_error=truncated", "/?pipeline_done=1"]:
             notice = ""
             if self.path == "/?cycle_ok=1":
                 notice = "Запрос завершён. Проверьте ответ и новую запись памяти ниже."
             elif self.path == "/?cycle_error=1":
-                notice = "Запрос завершился ошибкой. Ответ ниже относится к предыдущему успешному запросу."
+                notice = "Запрос завершился ошибкой. Проверьте причину и повторите сохранённый вопрос."
             elif self.path == "/?cycle_error=401":
-                notice = "HTTP 401: ключ отклонён. Ответ ниже относится к предыдущему запросу."
+                notice = "HTTP 401: ключ отклонён. Проверьте настройки доступа."
             elif self.path == "/?cycle_error=429":
-                notice = "HTTP 429: лимит запросов. Не повторяйте вопрос сразу. Ответ ниже — предыдущий."
+                notice = "HTTP 429: лимит запросов. Не повторяйте вопрос сразу. Вопрос сохранён для повторной отправки."
             elif self.path == "/?cycle_error=truncated":
                 notice = "Ответ модели усечён и не сохранён как успешный."
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Cache-Control", "no-store")
             self.send_header("X-AION-Instance", INSTANCE_ID)
             self.send_header("X-AION-Data", DATA_ID)
             self.send_header("X-Content-Type-Options", "nosniff")
             self.send_header("Content-Security-Policy", "default-src 'self'; style-src 'unsafe-inline'; form-action 'self'")
             self.end_headers()
-            self.wfile.write(render_home(notice).encode("utf-8"))
+            self.wfile.write(render_home(notice, pipeline_open=self.path == "/?pipeline_done=1").encode("utf-8"))
         else:
             self.send_response(404)
             self.end_headers()
 
     def do_POST(self):
+        global LAST_CYCLE_RECEIPT
         if self.path == "/run":
             parsed_data = self._read_form()
             if parsed_data is None:
                 return
             user_prompt = parsed_data.get("user_prompt", [""])[0]
+            result = None
+            error = ""
             try:
-                run_cycle(user_prompt if user_prompt.strip() else None)
+                result = run_cycle(user_prompt if user_prompt.strip() else None)
                 location = "/?cycle_ok=1"
             except ProviderRateLimitError:
+                error = "HTTP 429: лимит запросов провайдера."
                 location = "/?cycle_error=429"
             except ProviderHTTPError as exc:
+                error = "HTTP 401: ключ отклонён." if exc.status_code == 401 else "Ошибка HTTP провайдера."
                 location = "/?cycle_error=401" if exc.status_code == 401 else "/?cycle_error=1"
             except ProviderTruncatedError:
+                error = "Ответ модели усечён."
                 location = "/?cycle_error=truncated"
+            except RuntimeLimitError:
+                error = "Достигнут лимит времени или числа вызовов."
+                location = "/?cycle_error=1"
             except Exception:
                 print("[ERROR] Cycle execution failed; details hidden")
+                error = "Запрос завершился ошибкой. Технические детали скрыты."
+                location = "/?cycle_error=1"
+            LAST_CYCLE_RECEIPT = _cycle_receipt(user_prompt or "Продолжить предыдущий контекст", result, error)
+            if LAST_CYCLE_RECEIPT.get("error") and location == "/?cycle_ok=1":
                 location = "/?cycle_error=1"
             self.send_response(303)
             self.send_header("Location", location)
@@ -227,7 +299,7 @@ class AionHandler(BaseHTTPRequestHandler):
                 except (JsonStorageError, TextSafetyError, TypeError):
                     print("[ERROR] Empty-task state was not persisted; details hidden")
             self.send_response(303)
-            self.send_header("Location", "/")
+            self.send_header("Location", "/?pipeline_done=1")
             self.end_headers()
         else:
             self.send_response(404)

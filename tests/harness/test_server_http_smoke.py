@@ -44,7 +44,7 @@ with TemporaryDirectory() as temp_dir:
 
     def fake_cycle(prompt=None):
         cycle_calls.append(prompt)
-        return {"status": "idle"}
+        return {"status": "idle", "last_answer": "answer to " + str(prompt)}
 
     saved_prompt = "single <question>"
     saved_answer = "four <answer>"
@@ -54,7 +54,7 @@ with TemporaryDirectory() as temp_dir:
     ), patch.object(
         server, "session_snapshot", return_value={"status": "ok", "tasks": [{
             "id": "task-123", "kind": "cycle", "status": "completed", "prompt": saved_prompt,
-            "result": {"last_answer": saved_answer}}]}
+            "result": {"status": "idle", "last_answer": saved_answer}}]}
     ), patch.object(
         server, "get_execution_limits", return_value={"max_iterations": 2}
     ), patch.object(
@@ -95,7 +95,7 @@ with TemporaryDirectory() as temp_dir:
                 },
             )
             assert status == 303
-            assert headers["Location"] == "/"
+            assert headers["Location"] == "/?pipeline_done=1"
             assert pipeline_calls == ["compare safely"]
             stored = pipeline_state.read_text(encoding="utf-8")
             assert fake_key not in stored
@@ -106,6 +106,8 @@ with TemporaryDirectory() as temp_dir:
             assert status == 200
             assert b"<script>alert('x')</script>" not in body
             assert b"&lt;/pre&gt;&lt;script&gt;" in body
+            status, _, body = request(port, "GET", "/?pipeline_done=1")
+            assert status == 200 and b'<details class="card" open>' in body
 
             run_form = urlencode({"user_prompt": "single control"})
             status, headers, _ = request(
@@ -120,6 +122,16 @@ with TemporaryDirectory() as temp_dir:
             )
             assert status == 303 and headers["Location"] == "/?cycle_ok=1"
             assert cycle_calls == ["single control"]
+            status, _, body = request(port, "GET", "/?cycle_ok=1")
+            assert status == 200
+            main = body.split(b'<details', 1)[0]
+            assert b"answer to single control" in main
+            assert b"four &lt;answer&gt;" not in main
+            assert b'<details class="card"><summary>' in body
+            assert b'{{RETRY_PROMPT}}' not in body
+            status, headers, script = request(port, "GET", "/ui.js")
+            assert status == 200 and "application/javascript" in headers["Content-Type"]
+            assert b"button.disabled = true" in script
 
             cycle_mock.side_effect = RuntimeError("provider failed")
             status, headers, _ = request(
@@ -131,6 +143,20 @@ with TemporaryDirectory() as temp_dir:
             status, _, body = request(port, "GET", "/?cycle_error=1")
             assert status == 200
             assert "Запрос завершился ошибкой".encode("utf-8") in body
+            main = body.split(b'<details', 1)[0]
+            assert b">single control</textarea>" in main
+            assert b"answer to single control" not in main
+            assert b"four &lt;answer&gt;" not in main
+            assert b"provider failed" not in body
+            # A retry of exactly the same prompt must show its new result.
+            cycle_mock.side_effect = fake_cycle
+            status, headers, _ = request(port, "POST", "/run", body=run_form,
+                                        headers={"Content-Type": "application/x-www-form-urlencoded"})
+            assert status == 303 and headers["Location"] == "/?cycle_ok=1"
+            status, _, body = request(port, "GET", headers["Location"])
+            main = body.split(b'<details', 1)[0]
+            assert b"answer to single control" in main
+            assert b">single control</textarea>" not in main
 
             for exception, error_path, message in (
                 (ProviderHTTPError(401, "safe"), "/?cycle_error=401", "HTTP 401"),
@@ -146,6 +172,24 @@ with TemporaryDirectory() as temp_dir:
                 status, _, body = request(port, "GET", error_path)
                 assert status == 200 and message.encode("utf-8") in body
 
+            cycle_mock.side_effect = None
+            cycle_mock.return_value = {"status": "idle", "last_answer": ""}
+            status, headers, _ = request(port, "POST", "/run", body=run_form,
+                                        headers={"Content-Type": "application/x-www-form-urlencoded"})
+            assert status == 303 and headers["Location"] == "/?cycle_error=1"
+            status, _, body = request(port, "GET", headers["Location"])
+            assert "Ответ отсутствует".encode("utf-8") in body
+            # On restart, the most recent failed journal entry wins over stale state.
+            with patch.object(server, "LAST_CYCLE_RECEIPT", None), patch.object(
+                server, "session_snapshot", return_value={"tasks": [
+                    {"kind": "cycle", "status": "error", "prompt": "failed <question>",
+                     "id": "failed-id", "result": {"status": "error"}}
+                ]}
+            ):
+                status, _, body = request(port, "GET", "/")
+                main = body.split(b'<details', 1)[0]
+                assert b"failed &lt;question&gt;</textarea>" in main
+                assert b"four &lt;answer&gt;" not in main
             connection = HTTPConnection("127.0.0.1", port, timeout=3)
             try:
                 connection.putrequest("POST", "/pipeline")
