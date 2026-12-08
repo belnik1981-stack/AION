@@ -21,6 +21,10 @@ if [[ -e "$shortcut" || -L "$shortcut" ]]; then
     printf '[AION] Ярлык %s уже существует и отличается; он не изменён.\n' "$shortcut" >&2
     exit 1
 fi
-ln "$temporary" "$shortcut"
+# Android can deny hard links; publish without replacing an existing shortcut.
+if ! mv -nT -- "$temporary" "$shortcut" || [[ -e "$temporary" ]]; then
+    printf '[AION] Не удалось установить ярлык без перезаписи: %s\n' "$shortcut" >&2
+    exit 1
+fi
 printf '[AION] Ярлык создан: %s\n' "$shortcut"
 printf '[AION] Добавьте виджет Termux:Widget на главный экран Android.\n'
