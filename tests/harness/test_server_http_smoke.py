@@ -95,7 +95,7 @@ with TemporaryDirectory() as temp_dir:
                 },
             )
             assert status == 303
-            assert headers["Location"] == "/"
+            assert headers["Location"] == "/?pipeline_done=1"
             assert pipeline_calls == ["compare safely"]
             stored = pipeline_state.read_text(encoding="utf-8")
             assert fake_key not in stored
@@ -106,6 +106,8 @@ with TemporaryDirectory() as temp_dir:
             assert status == 200
             assert b"<script>alert('x')</script>" not in body
             assert b"&lt;/pre&gt;&lt;script&gt;" in body
+            status, _, body = request(port, "GET", "/?pipeline_done=1")
+            assert status == 200 and b'<details class="card" open>' in body
 
             run_form = urlencode({"user_prompt": "single control"})
             status, headers, _ = request(
