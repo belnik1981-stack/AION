@@ -11,7 +11,14 @@ INSTALLER = ROOT / "scripts" / "install_termux_widget.sh"
 
 with TemporaryDirectory() as temporary:
     shortcut_dir = Path(temporary) / "shortcuts"
-    environment = dict(os.environ, AION_WIDGET_SHORTCUTS_DIR=str(shortcut_dir))
+    # Reproduce Android's hard-link restriction on ordinary Linux CI hosts.
+    blocked_bin = Path(temporary) / "bin"
+    blocked_bin.mkdir()
+    blocked_ln = blocked_bin / "ln"
+    blocked_ln.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+    blocked_ln.chmod(0o700)
+    environment = dict(os.environ, AION_WIDGET_SHORTCUTS_DIR=str(shortcut_dir),
+                       PATH=str(blocked_bin) + os.pathsep + os.environ["PATH"])
 
     first = subprocess.run(["bash", str(INSTALLER)], env=environment,
                            capture_output=True, text=True)
