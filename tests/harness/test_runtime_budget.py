@@ -64,6 +64,27 @@ assert created[0][0] == "model-a:free"
 assert 0 < created[0][1] <= 5
 
 
+now[0] = 300.0
+late_budget = ExecutionBudget(timeout_seconds=5, max_calls=2, clock=lambda: now[0])
+
+
+def late_response(*args, **kwargs):
+    now[0] = 306.0
+    return "late result"
+
+
+with patch.object(FakeProvider, "ask", side_effect=late_response), patch.object(
+    llm, "create_provider", fake_create_provider
+), use_budget(late_budget):
+    try:
+        llm.ask_llm("task", model="model-a:free")
+    except RuntimeLimitError as exc:
+        assert exc.code == "runtime_deadline_exceeded"
+    else:
+        raise AssertionError("A response arriving after the deadline must be discarded")
+assert late_budget.snapshot()["calls_used"] == 1
+
+
 # The longer Truth deadline applies only to a real multi-model selection.
 truth_limits = get_execution_limits()
 assert 0 < truth_limits["timeout_seconds"] < truth_limits["multi_model_timeout_seconds"] <= 180

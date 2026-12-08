@@ -61,12 +61,17 @@ class ExecutionBudget:
     def _remaining(self) -> float:
         return self.deadline - self.clock()
 
-    def reserve_call(self) -> None:
-        """Reserve exactly one provider attempt or stop before network access."""
+    def check_deadline(self) -> None:
+        """Stop if the shared monotonic deadline has expired."""
 
         if self._remaining() <= 0:
             self.stop_reason = "runtime_deadline_exceeded"
             raise RuntimeLimitError(self.stop_reason)
+
+    def reserve_call(self) -> None:
+        """Reserve exactly one provider attempt or stop before network access."""
+
+        self.check_deadline()
         if self.calls_used >= self.max_calls:
             self.stop_reason = "runtime_call_limit_exceeded"
             raise RuntimeLimitError(self.stop_reason)

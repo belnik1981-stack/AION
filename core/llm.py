@@ -17,7 +17,10 @@ def ask_llm(prompt: str, max_tokens: int | None = None, model: str | None = None
         budget.reserve_call()
         timeout = budget.provider_timeout()
     provider = create_provider(model=model, timeout=timeout)
-    return provider.ask(prompt, max_tokens=max_tokens)
+    response = provider.ask(prompt, max_tokens=max_tokens)
+    if budget is not None:
+        budget.check_deadline()
+    return response
 
 
 def llm_status(model: str | None = None) -> dict:
