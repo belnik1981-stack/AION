@@ -202,8 +202,6 @@ class AionHandler(BaseHTTPRequestHandler):
             self.end_headers()
 
     def _authorized_form(self, data):
-        if DEFECTS is None and self.path != "/defect":
-            return True  # compatibility for offline harnesses, not the launched server
         supplied = data.get("csrf", [""])[0]
         if hmac.compare_digest(supplied.encode("utf-8"), CSRF.encode("ascii")):
             return True

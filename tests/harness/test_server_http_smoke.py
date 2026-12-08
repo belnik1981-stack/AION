@@ -65,11 +65,13 @@ with TemporaryDirectory() as temp_dir:
             assert headers["X-Content-Type-Options"] == "nosniff"
             assert "default-src 'self'" in headers["Content-Security-Policy"]
             assert b"AION Control Panel" in body
+            token_marker = b'name="csrf" value="'
+            csrf = body.split(token_marker, 1)[1].split(b'"', 1)[0].decode("ascii")
 
             status, _, _ = request(port, "GET", "/missing")
             assert status == 404
 
-            form = urlencode({"user_prompt": "compare safely"})
+            form = urlencode({"user_prompt": "compare safely", "csrf": csrf})
             status, headers, _ = request(
                 port,
                 "POST",
@@ -93,7 +95,7 @@ with TemporaryDirectory() as temp_dir:
             assert b"<script>alert('x')</script>" not in body
             assert b"&lt;/pre&gt;&lt;script&gt;" in body
 
-            run_form = urlencode({"user_prompt": "single control"})
+            run_form = urlencode({"user_prompt": "single control", "csrf": csrf})
             status, headers, _ = request(
                 port,
                 "POST",
