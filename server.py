@@ -61,18 +61,19 @@ HTML_TEMPLATE = """<!DOCTYPE html>
     </div>
     {{LAST_ANSWER}}
 
-    <details class="card">
+    <details class="card"{{PIPELINE_OPEN}}>
         <summary>Сравнение моделей (pipeline)</summary>
         <form action="/pipeline" method="POST">
             <textarea name="user_prompt" placeholder="Один запрос для сравнения нескольких моделей и ротации ролей..."></textarea>
             <button type="submit" class="pipeline-btn">Запустить сравнительный pipeline</button>
         </form>
-        <h3>Результат сравнения</h3><pre>{{PIPELINE_STATE}}</pre>
+        {{PIPELINE_ANSWER}}
     </details>
 
     <details class="card"><summary>Техническая диагностика и история</summary>
     <div class="card"><h3>[CURRENT STATE / LAST RESPONSE — single cycle]</h3><pre>{{STATE}}</pre></div>
     <div class="card"><h3>[OPERATIONAL MEMORY]</h3><pre>{{SESSION_STATE}}</pre></div>
+    <div class="card"><h3>[LAST PIPELINE RESULT]</h3><pre>{{PIPELINE_STATE}}</pre></div>
     <div class="card"><h3>[EXECUTION LIMITS]</h3><pre>{{LIMITS}}</pre></div>
     </details>
 </body>
@@ -133,15 +134,19 @@ def _cycle_receipt(prompt: str, result=None, error: str = "") -> dict:
             "error": error}
 
 
-def render_home(run_status: str = "") -> str:
+def render_home(run_status: str = "", *, pipeline_open: bool = False) -> str:
     limits = json.dumps(get_execution_limits(), indent=2, ensure_ascii=False)
     state_data = _safe_display(load_state, "state_load")
     state = json.dumps(state_data, indent=2, ensure_ascii=False)
-    pipeline_state = json.dumps(
-        _safe_display(load_pipeline_state, "pipeline_state_load"),
-        indent=2,
-        ensure_ascii=False,
-    )
+    pipeline_data = _safe_display(load_pipeline_state, "pipeline_state_load")
+    pipeline_state = json.dumps(pipeline_data, indent=2, ensure_ascii=False)
+    pipeline_answer = ""
+    if pipeline_data:
+        answer = pipeline_data.get("final_answer")
+        if pipeline_data.get("status") == "ok" and isinstance(answer, str) and answer.strip():
+            pipeline_answer = "<h3>Результат сравнения</h3><pre>" + html.escape(answer) + "</pre>"
+        else:
+            pipeline_answer = "<p role=\"alert\">Сравнение не завершено. Подробности в диагностике.</p>"
     session_data = _safe_display(lambda: session_snapshot(limit=5), "session_load")
     session_state = json.dumps(session_data, indent=2, ensure_ascii=False)
     last_answer = ""
@@ -184,6 +189,7 @@ def render_home(run_status: str = "") -> str:
         "RETRY_PROMPT": html.escape(retry_prompt), "LIMITS": html.escape(limits),
         "STATE": html.escape(state), "PIPELINE_STATE": html.escape(pipeline_state),
         "SESSION_STATE": html.escape(session_state),
+        "PIPELINE_ANSWER": pipeline_answer, "PIPELINE_OPEN": " open" if pipeline_open else "",
     }
     # One pass: untrusted text containing a template marker stays literal.
     return re.sub(r"\{\{([A-Z_]+)\}\}", lambda m: values.get(m[1], m[0]), HTML_TEMPLATE)
@@ -213,7 +219,7 @@ class AionHandler(BaseHTTPRequestHandler):
             return
         if self.path in ["/", "/index.html", "/?cycle_ok=1", "/?cycle_error=1",
                          "/?cycle_error=401", "/?cycle_error=429",
-                         "/?cycle_error=truncated"]:
+                         "/?cycle_error=truncated", "/?pipeline_done=1"]:
             notice = ""
             if self.path == "/?cycle_ok=1":
                 notice = "Запрос завершён. Проверьте ответ и новую запись памяти ниже."
@@ -233,7 +239,7 @@ class AionHandler(BaseHTTPRequestHandler):
             self.send_header("X-Content-Type-Options", "nosniff")
             self.send_header("Content-Security-Policy", "default-src 'self'; style-src 'unsafe-inline'; form-action 'self'")
             self.end_headers()
-            self.wfile.write(render_home(notice).encode("utf-8"))
+            self.wfile.write(render_home(notice, pipeline_open=self.path == "/?pipeline_done=1").encode("utf-8"))
         else:
             self.send_response(404)
             self.end_headers()
@@ -293,7 +299,7 @@ class AionHandler(BaseHTTPRequestHandler):
                 except (JsonStorageError, TextSafetyError, TypeError):
                     print("[ERROR] Empty-task state was not persisted; details hidden")
             self.send_response(303)
-            self.send_header("Location", "/")
+            self.send_header("Location", "/?pipeline_done=1")
             self.end_headers()
         else:
             self.send_response(404)
