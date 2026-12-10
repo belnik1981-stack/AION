@@ -47,6 +47,30 @@ assert calls[:2] == ["model-a:free", "model-b:free"], calls
 assert ok["rotations_used"] == 1, ok
 assert saved == ["synthesizer by model-b:free"], saved
 
+
+# A near-identical second candidate may correct the first. It must reach the
+# verifier; repeated failed verdicts still stop by the existing cycle guard.
+revised_answers = iter([
+    "Данные отчета подтверждают что метод стабильно снижает риск при испытании.",
+    "Данные отчета не подтверждают что метод стабильно снижает риск при испытании.",
+])
+revised_verdicts = iter([(False, "FAIL: claim unsupported"), (True, "OK")])
+revised_checks = []
+def check_revised(task, answer, model=None):
+    revised_checks.append(answer)
+    return next(revised_verdicts)
+
+revised_multi, _, revised_memory = run_case(
+    lambda model: "Raw answer from " + model,
+    check_revised,
+    role_fn=lambda role, model: (
+        next(revised_answers) if role == "synthesizer" else role + " ok"
+    ),
+    max_iterations=2,
+)
+assert revised_multi["status"] == "ok" and revised_multi["rotations_used"] == 2, revised_multi
+assert len(revised_checks) == 2 and revised_memory == [revised_checks[-1]], revised_multi
+
 # Losing a model cannot be classified as a successful multi-model consensus.
 provider_failure, _, _ = run_case(
     lambda m: (_ for _ in ()).throw(RuntimeError("no provider")) if m == "model-b:free" else "Only one answer",

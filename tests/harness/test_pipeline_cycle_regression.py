@@ -2,6 +2,7 @@
 from unittest.mock import patch
 
 from core import pipeline
+from core.cycle_guard import semantic_similarity
 
 
 def execute_case(answers, critiques, max_iterations=3):
@@ -60,5 +61,34 @@ bounded, bounded_calls = execute_case(
 assert bounded["status"] == "max_iterations_reached", bounded
 assert bounded["iterations_used"] == 2, bounded
 assert bounded_calls["final_critic"] == 2, bounded_calls
+
+
+# A small textual change can reverse a claim or its quantity. Let the final
+# critic examine the revision instead of declaring a semantic cycle first.
+first_claim = (
+    "Данные отчета подтверждают что метод стабильно снижает риск "
+    "при одинаковых условиях испытания."
+)
+corrected_claim = first_claim.replace("подтверждают", "не подтверждают")
+assert semantic_similarity(first_claim, corrected_claim) >= 0.82
+corrected, corrected_calls = execute_case(
+    [first_claim, corrected_claim],
+    [(False, "FAIL: conclusion unsupported"), (True, "OK")],
+)
+assert corrected["status"] == "ok" and corrected["iterations_used"] == 2, corrected
+assert corrected_calls == {"final_critic": 2, "memory": 1}, corrected_calls
+
+first_quantity = (
+    "По данным исследования результат составил 10 единиц "
+    "при одинаковых условиях испытания."
+)
+corrected_quantity = first_quantity.replace("10", "20")
+assert semantic_similarity(first_quantity, corrected_quantity) >= 0.82
+numeric, numeric_calls = execute_case(
+    [first_quantity, corrected_quantity],
+    [(False, "FAIL: quantity unsupported"), (True, "OK")],
+)
+assert numeric["status"] == "ok" and numeric["iterations_used"] == 2, numeric
+assert numeric_calls == {"final_critic": 2, "memory": 1}, numeric_calls
 
 print("PIPELINE CYCLE REGRESSION: PASS")
