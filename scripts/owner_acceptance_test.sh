@@ -287,8 +287,7 @@ if ((LIVE_MODE)); then
   CURRENT_STAGE="live_two_model_trial"
   if [[ -z "${AION_API_KEY:-}" ]]; then
     [[ -t 0 ]] || fail_stage "--live needs an interactive terminal when AION_API_KEY is unset."
-    printf "OpenRouter API key: " > /dev/tty
-    if ! IFS= read -r -s AION_API_KEY < /dev/tty; then
+    if ! IFS= read -r -s -p "OpenRouter API key: " AION_API_KEY < /dev/tty 2> /dev/tty; then
       printf '\n' > /dev/tty
       fail_stage "Cannot read OpenRouter API key from terminal."
     fi
