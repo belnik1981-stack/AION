@@ -2,6 +2,7 @@
 from unittest.mock import patch
 
 from core import pipeline
+from core.cycle_guard import semantic_similarity
 
 
 def execute_case(answers, critiques, max_iterations=3):
@@ -69,6 +70,7 @@ first_claim = (
     "при одинаковых условиях испытания."
 )
 corrected_claim = first_claim.replace("подтверждают", "не подтверждают")
+assert semantic_similarity(first_claim, corrected_claim) >= 0.82
 corrected, corrected_calls = execute_case(
     [first_claim, corrected_claim],
     [(False, "FAIL: conclusion unsupported"), (True, "OK")],
@@ -81,6 +83,7 @@ first_quantity = (
     "при одинаковых условиях испытания."
 )
 corrected_quantity = first_quantity.replace("10", "20")
+assert semantic_similarity(first_quantity, corrected_quantity) >= 0.82
 numeric, numeric_calls = execute_case(
     [first_quantity, corrected_quantity],
     [(False, "FAIL: quantity unsupported"), (True, "OK")],
