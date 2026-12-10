@@ -12,7 +12,8 @@ runs the offline acceptance suite in an isolated local clone.
 
   --offline          Run offline acceptance only (default).
   --live             After offline PASS, run the bounded two-model OpenRouter
-                     trial. Requires AION_API_KEY; free-only policy is forced.
+                     trial. Prompt on the terminal if AION_API_KEY is unset;
+                     free-only policy is forced.
   --local-revision   Validate the current clean commit without fetching or
                      claiming that it is current master (intended for CI/dev).
   --help             Show this help.
@@ -284,8 +285,17 @@ pass_stage "$CURRENT_STAGE"
 LIVE_RESULT="SKIP"
 if ((LIVE_MODE)); then
   CURRENT_STAGE="live_two_model_trial"
-  [[ -n "${AION_API_KEY:-}" ]] \
-    || fail_stage "--live requires AION_API_KEY in the environment."
+  if [[ -z "${AION_API_KEY:-}" ]]; then
+    [[ -t 0 ]] || fail_stage "--live needs an interactive terminal when AION_API_KEY is unset."
+    printf "OpenRouter API key: " > /dev/tty
+    if ! IFS= read -r -s AION_API_KEY < /dev/tty; then
+      printf '\n' > /dev/tty
+      fail_stage "Cannot read OpenRouter API key from terminal."
+    fi
+    printf '\n' > /dev/tty
+    [[ -n "$AION_API_KEY" ]] || fail_stage "OpenRouter API key is empty."
+    export AION_API_KEY
+  fi
   [[ -x "$VENV_PATH/bin/python" ]] \
     || fail_stage "Acceptance Python environment is unavailable."
   (
