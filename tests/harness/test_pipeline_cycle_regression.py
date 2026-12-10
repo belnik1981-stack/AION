@@ -61,4 +61,31 @@ assert bounded["status"] == "max_iterations_reached", bounded
 assert bounded["iterations_used"] == 2, bounded
 assert bounded_calls["final_critic"] == 2, bounded_calls
 
+
+# A small textual change can reverse a claim or its quantity. Let the final
+# critic examine the revision instead of declaring a semantic cycle first.
+first_claim = (
+    "Данные отчета подтверждают что метод стабильно снижает риск "
+    "при одинаковых условиях испытания."
+)
+corrected_claim = first_claim.replace("подтверждают", "не подтверждают")
+corrected, corrected_calls = execute_case(
+    [first_claim, corrected_claim],
+    [(False, "FAIL: conclusion unsupported"), (True, "OK")],
+)
+assert corrected["status"] == "ok" and corrected["iterations_used"] == 2, corrected
+assert corrected_calls == {"final_critic": 2, "memory": 1}, corrected_calls
+
+first_quantity = (
+    "По данным исследования результат составил 10 единиц "
+    "при одинаковых условиях испытания."
+)
+corrected_quantity = first_quantity.replace("10", "20")
+numeric, numeric_calls = execute_case(
+    [first_quantity, corrected_quantity],
+    [(False, "FAIL: quantity unsupported"), (True, "OK")],
+)
+assert numeric["status"] == "ok" and numeric["iterations_used"] == 2, numeric
+assert numeric_calls == {"final_critic": 2, "memory": 1}, numeric_calls
+
 print("PIPELINE CYCLE REGRESSION: PASS")
