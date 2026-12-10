@@ -1,10 +1,16 @@
 """Exercise the owner launcher without network, API calls, or project memory."""
 
+import errno
 import os
 from pathlib import Path
+import pty
+import select
 import shutil
+import signal
 import subprocess
+import sys
 import tempfile
+import time
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -22,6 +28,45 @@ def run(*args: str, cwd: Path, env: dict[str, str]) -> subprocess.CompletedProce
         timeout=30,
         check=False,
     )
+
+
+def run_with_terminal(*args: str, cwd: Path, env: dict[str, str]):
+    """Exercise the terminal prompt without a provider or a real credential."""
+    pid, master = pty.fork()
+    if pid == 0:
+        os.chdir(cwd)
+        os.execvpe("bash", ["bash", *args], env)
+    output = bytearray()
+    sent = False
+    deadline = time.monotonic() + 30
+    timed_out = False
+    try:
+        while time.monotonic() < deadline:
+            ready, _, _ = select.select(
+                [master], [], [], max(0, min(0.5, deadline - time.monotonic()))
+            )
+            if not ready:
+                continue
+            try:
+                chunk = os.read(master, 4096)
+            except OSError as error:
+                if error.errno == errno.EIO:
+                    break
+                raise
+            if not chunk:
+                break
+            output.extend(chunk)
+            if not sent and b"OpenRouter API key:" in output:
+                os.write(master, b"synthetic\n")
+                sent = True
+        else:
+            timed_out = True
+            os.kill(pid, signal.SIGKILL)
+    finally:
+        os.close(master)
+        _, status = os.waitpid(pid, 0)
+    assert not timed_out, output.decode("utf-8", "replace")
+    return os.waitstatus_to_exitcode(status), output.decode("utf-8", "replace"), sent
 
 
 syntax = subprocess.run(
@@ -48,7 +93,14 @@ with tempfile.TemporaryDirectory() as temp_dir:
     (project / "scripts" / "cloud_check.sh").write_text(
         "#!/usr/bin/env bash\nset -eu\n"
         "if printenv AION_EXPECTED_SHA >/dev/null; then exit 99; fi\n"
+        "if printenv AION_API_KEY >/dev/null; then exit 98; fi\n"
         "echo '[PASS] OFFLINE LIFE TRIAL'\n",
+        encoding="utf-8",
+    )
+    (project / "scripts" / "live_two_model_probe.sh").write_text(
+        "#!/usr/bin/env bash\nset -eu\n"
+        '[[ "${AION_API_KEY:-}" == synthetic && "${AION_FREE_ONLY:-}" == 1 ]]\n'
+        "echo '[PASS] LIVE STUB'\n",
         encoding="utf-8",
     )
     (project / "knowledge" / "truth" / "truth.json").write_text(
@@ -138,8 +190,25 @@ with tempfile.TemporaryDirectory() as temp_dir:
         env=live_without_key_env,
     )
     assert live_without_key.returncode != 0
-    assert "--live requires AION_API_KEY" in live_without_key.stdout
+    assert "needs an interactive terminal" in live_without_key.stdout
     assert memory.read_bytes() == before
+    assert not list(temp_root.glob("aion-owner-acceptance.*"))
+
+    (base / "venv-outside-project" / "bin").mkdir(parents=True)
+    (base / "venv-outside-project" / "bin" / "python").symlink_to(sys.executable)
+    prompted_status, prompted_output, prompted = run_with_terminal(
+        "scripts/owner_acceptance_test.sh",
+        "--local-revision",
+        "--live",
+        cwd=project,
+        env=live_without_key_env,
+    )
+    assert prompted and prompted_status == 0, prompted_output
+    assert "live=PASS" in prompted_output, prompted_output
+    assert "synthetic" not in prompted_output, prompted_output
+    assert memory.read_bytes() == before
+    assert all(b"synthetic" not in path.read_bytes()
+               for path in report_dir.glob("owner-acceptance-*"))
     assert not list(temp_root.glob("aion-owner-acceptance.*"))
 
 
