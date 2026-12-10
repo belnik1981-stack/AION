@@ -222,7 +222,9 @@ def _legacy_pipeline(task: str, task_type: str, max_iterations: int, evidence_me
         if final_answer.startswith("[ОШИБКА"):
             return {"status": "error", "stage": "synthesizer", "detail": final_answer, "evidence": evidence_meta}
         observed = guard.observe("synthesizer", final_answer)
-        if observed.cycle_detected:
+        # Similar wording can hide a correction; let the verifier inspect it.
+        # Exact repeats and repeated failed verdicts still stop bounded loops.
+        if observed.cycle_detected and observed.cycle_type != "semantic_rephrase":
             cycle_info = {"type": observed.cycle_type, "reason": observed.reason, "iteration": iteration}
             stop_reason = "cycle_detected"
             break
@@ -450,7 +452,9 @@ def _multi_model_pipeline(
         if final_answer.startswith("[ОШИБКА"):
             return multi_error("synthesizer", final_answer)
         observed = guard.observe("synthesizer", final_answer)
-        if observed.cycle_detected:
+        # Similar wording can hide a correction; let the verifier inspect it.
+        # Exact repeats and repeated failed verdicts still stop bounded loops.
+        if observed.cycle_detected and observed.cycle_type != "semantic_rephrase":
             cycle_info = {"type": observed.cycle_type, "reason": observed.reason, "round": r + 1}
             stop_reason = "cycle_detected"
             break
