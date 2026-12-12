@@ -31,6 +31,7 @@ echo "[2/4] Offline architecture and safety tests"
 for test_file in \
   tests/harness/test_current_architecture.py \
   tests/harness/test_colab_trial.py \
+  tests/harness/test_colab_notebook.py \
   tests/harness/test_repository_hygiene.py \
   tests/harness/test_information_cleaning_trial.py \
   tests/harness/test_evidence_objects_v2.py \
