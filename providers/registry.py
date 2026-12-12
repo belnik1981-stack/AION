@@ -19,6 +19,10 @@ def create_provider(model: str | None = None, timeout: float | None = None):
     if provider_name == "openai_compatible":
         return OpenAICompatibleProvider(model=model, timeout_cap=timeout)
 
+    if provider_name == "colab":
+        from providers.colab import ColabProvider
+        return ColabProvider(model=model, timeout=timeout)
+
     raise ValueError(f"Неизвестный провайдер: {provider_name}")
 
 
