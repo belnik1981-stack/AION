@@ -22,6 +22,9 @@ def run(*args: str, cwd: Path, env: dict[str, str]) -> subprocess.CompletedProce
         ["bash", *args],
         cwd=cwd,
         env=env,
+        # Noninteractive cases must not inherit the owner's Termux terminal.
+        # The separate PTY test below covers interactive credential entry.
+        stdin=subprocess.DEVNULL,
         text=True,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
