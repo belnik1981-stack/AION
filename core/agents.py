@@ -6,6 +6,7 @@ Governance-контекст и может быть запущена на явн�
 """
 
 import os
+from time import sleep
 
 from core.llm import ask_llm
 from providers.base import (
@@ -15,7 +16,7 @@ from providers.base import (
     ProviderResponseTooLargeError,
     ProviderTruncatedError,
 )
-from core.runtime_budget import RuntimeLimitError
+from core.runtime_budget import RuntimeLimitError, current_budget
 from core.truth import get_principles, get_execution_limits
 
 
@@ -92,6 +93,24 @@ def governance_context() -> str:
     )
 
 
+def _wait_for_upstream_retry(role: str, exc: ProviderRateLimitError) -> bool:
+    # No retry without explicit upstream evidence, an advertised delay and
+    # an active execution budget. The gateway independently reserves the call.
+    execution = current_budget()
+    delay = exc.retry_after_seconds
+    if (exc.scope != "upstream_provider" or type(delay) is not int or delay <= 0
+            or execution is None or execution.calls_used >= execution.max_calls):
+        return False
+    if execution.provider_timeout() <= delay:
+        return False
+    sleep(delay)
+    execution.provider_timeout()
+    if execution.calls_used >= execution.max_calls:
+        return False
+    execution.role_rate_limit_retries.append({"role": role, "retry_after_seconds": delay})
+    return True
+
+
 def _ask(role: str, content: str, model: str | None = None) -> str:
     prompt = (
         f"{governance_context()}\n\n"
@@ -103,20 +122,31 @@ def _ask(role: str, content: str, model: str | None = None) -> str:
         try:
             result = ask_llm(prompt, max_tokens=budget, model=model)
         except ProviderTruncatedError:
-            # Exactly one bounded retry for a truncated answer, never for HTTP 429.
-            # Never treat the incomplete first response as successful output.
+            # Exactly one bounded retry for a truncated answer. A subsequent
+            # failure is not retried, even if its category changes.
             enabled = os.getenv("AION_TRUNCATION_RETRY", "1").strip().lower() in ("1", "true", "yes", "on")
             next_budget = min(_ceiling(), max(budget + 256, budget * 2))
             if not enabled or next_budget <= budget:
                 raise
             result = ask_llm(prompt, max_tokens=next_budget, model=model)
+        except ProviderRateLimitError as exc:
+            # Only the failed role is repeated, with the same prompt/model.
+            # Any second failure escapes to the typed failure handlers.
+            if not _wait_for_upstream_retry(role, exc):
+                raise
+            result = ask_llm(prompt, max_tokens=budget, model=model)
         if not isinstance(result, str) or not result.strip():
             raise ValueError("LLM вернула пустой ответ")
         return result.strip()
     except RuntimeLimitError as exc:
         return f"[ОШИБКА:{role}] {exc.code}"
-    except ProviderRateLimitError:
-        return f"[ОШИБКА:{role}] provider_rate_limited"
+    except ProviderRateLimitError as exc:
+        detail = f"[ОШИБКА:{role}] provider_rate_limited"
+        if exc.scope != "unknown" or exc.retry_after_seconds is not None:
+            detail += f" scope={exc.scope}"
+            if exc.retry_after_seconds is not None:
+                detail += f" retry_after_seconds={exc.retry_after_seconds}"
+        return detail
     except ProviderResponseTooLargeError:
         return f"[ОШИБКА:{role}] provider_response_too_large"
     except ProviderTruncatedError:

@@ -3,12 +3,13 @@
 import os
 from unittest.mock import patch
 
-from core import llm, pipeline
+from core import agents, llm, pipeline
 from core.runtime_budget import ExecutionBudget, RuntimeLimitError, use_budget
 from core.truth import get_execution_limits
 from providers.base import (
     ProviderHTTPError,
     ProviderRateLimitError,
+    ProviderTruncatedError,
     ProviderResponseTooLargeError,
 )
 
@@ -134,5 +135,89 @@ assert rate_limited == {
     "rate_limit_scope": "upstream_provider",
     "retry_after_seconds": 11,
 }, rate_limited
+
+# Role recovery: one retry only for confirmed upstream with a safe advertised
+# delay, within the existing shared time/call budget. No external API calls.
+def role_retry_case(effects, timeout=10, max_calls=2, active=True):
+    now = [100.0]
+    execution = ExecutionBudget(timeout_seconds=timeout, max_calls=max_calls, clock=lambda: now[0])
+    calls = []
+    sleeps = []
+    def fake_provider(prompt, max_tokens, model):
+        if active:
+            execution.reserve_call()
+        calls.append((prompt, max_tokens, model))
+        item = effects.pop(0)
+        if isinstance(item, BaseException):
+            raise item
+        return item
+    def fake_sleep(seconds):
+        sleeps.append(seconds)
+        now[0] += seconds
+    from contextlib import nullcontext
+    with (use_budget(execution) if active else nullcontext()):
+        with patch.object(agents, "ask_llm", fake_provider), patch.object(
+            agents, "sleep", fake_sleep
+        ), patch.dict(os.environ, {"AION_TRUNCATION_RETRY": "1", "AION_PLANNER_TOKENS": "512"}):
+            answer = agents.planner("task", model="test:free")
+    return answer, calls, sleeps, execution
+
+def upstream(delay=1):
+    return ProviderRateLimitError("PRIVATE", scope="upstream_provider", retry_after_seconds=delay)
+
+answer, calls, sleeps, execution = role_retry_case([upstream(), "OK"])
+assert answer == "OK" and len(calls) == 2 and calls[0] == calls[1]
+assert sleeps == [1] and execution.calls_used == 2
+assert execution.snapshot()["role_rate_limit_retries"] == [{"role": "planner", "retry_after_seconds": 1}]
+
+for err, timeout, max_calls, active in (
+    (ProviderRateLimitError("PRIVATE", scope="platform", retry_after_seconds=1), 10, 2, True),
+    (ProviderRateLimitError("PRIVATE", scope="unknown", retry_after_seconds=1), 10, 2, True),
+    (upstream(None), 10, 2, True),
+    (upstream(10), 10, 2, True),
+    (upstream(), 10, 1, True),
+    (upstream(), 10, 2, False),
+):
+    answer, calls, sleeps, execution = role_retry_case([err], timeout, max_calls, active)
+    assert answer.startswith("[ОШИБКА:planner] provider_rate_limited") and "PRIVATE" not in answer
+    assert len(calls) == 1 and sleeps == [] and not execution.role_rate_limit_retries
+
+for failures, expected_sleep in (
+    ([upstream(), upstream()], [1]),
+    ([upstream(), ProviderTruncatedError("length")], [1]),
+    ([ProviderTruncatedError("length"), upstream()], []),
+):
+    answer, calls, sleeps, execution = role_retry_case(failures)
+    assert answer.startswith("[ОШИБКА:planner]") and len(calls) == 2
+    assert sleeps == expected_sleep
+
+# Actual pipeline role sequence: prepared raw answers and successful Planner
+# are not repeated when Analyst is rate-limited and subsequently recovers.
+role_calls = []
+class RoleProvider:
+    def __init__(self, model):
+        self.model = model
+    def ask(self, prompt, max_tokens=None):
+        instruction = prompt.split("\n\nРОЛЬ:\n", 1)[1].split("\n\nРАБОЧИЙ МАТЕРИАЛ:\n", 1)[0]
+        role = next(name for name, text in agents.ROLE_INSTRUCTIONS.items() if text == instruction)
+        role_calls.append((role, self.model))
+        if role == "analyst" and sum(r == "analyst" for r, _ in role_calls) == 1:
+            raise upstream()
+        return "OK" if role == "verifier" else role + " result"
+
+prepared = {"model-a:free": "Independent A", "model-b:free": "Independent B"}
+with patch.dict(os.environ, {
+    "AION_MODELS": ",".join(prepared), "AION_EVIDENCE_BUNDLE": "",
+    "AION_MULTI_TEST_ROUNDS": "1", "AION_MAX_LLM_CALLS": "8",
+}, clear=False):
+    with patch.object(llm, "create_provider", side_effect=lambda model=None, timeout=None: RoleProvider(model)), patch.object(
+        agents, "sleep", return_value=None
+    ), patch.object(pipeline, "add_episodic_event", return_value=None):
+        recovered = pipeline.run_pipeline("Compare claims.", initial_raw_answers=prepared)
+assert recovered["status"] == "ok", recovered
+assert [r for r, _ in role_calls] == ["planner", "analyst", "analyst", "critic", "synthesizer", "verifier"], role_calls
+assert recovered["raw_answers"] == prepared and recovered["truth_verified"] is False
+assert recovered["runtime_budget"]["calls_used"] == 6
+assert recovered["runtime_budget"]["role_rate_limit_retries"] == [{"role": "analyst", "retry_after_seconds": 1}]
 
 print("[PASS] Global runtime deadline, model and LLM-call budgets fail closed")
