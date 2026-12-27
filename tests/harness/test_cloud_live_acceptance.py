@@ -12,7 +12,7 @@ import yaml
 
 from tools import cloud_live_acceptance as cloud
 
-KEY = "sk-or-v1-fake-test-not-a-real-key"
+KEY = "sk-or-v1-" + "fake-test-not-a-real-key"  # synthetic runtime fixture
 GOOD = (
     "[PASS] TWO DISTINCT MODEL IDS: foo/one:free, bar/two:free\n"
     "[PASS] MULTI MODEL PIPELINE\n[PASS] Truth unchanged\n"
