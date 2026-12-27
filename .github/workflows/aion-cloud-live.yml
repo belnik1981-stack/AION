@@ -1,0 +1,65 @@
+name: AION protected cloud live trial
+
+# No pull_request, pull_request_target, fork or scheduled repeated API traffic.
+# Run once for relevant changes merged into master, or explicitly on demand.
+on:
+  workflow_dispatch:
+  push:
+    branches: [master]
+    paths:
+      - '.github/workflows/aion-cloud-live.yml'
+      - 'tools/cloud_live_acceptance.py'
+      - 'tools/live_free_multi_model_trial.py'
+      - 'tools/select_free_openrouter_model.py'
+      - 'scripts/live_two_model_probe.sh'
+      - 'core/**'
+      - 'providers/**'
+      - 'security/**'
+      - 'knowledge/truth/**'
+      - 'requirements-core.txt'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: aion-protected-live-trial
+  cancel-in-progress: false
+
+jobs:
+  protected-ref:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Fail closed on any unprotected or non-master ref
+        shell: bash
+        run: |
+          if [[ "$GITHUB_REPOSITORY" != "belnik1981-stack/AION" ||
+                "$GITHUB_REF" != "refs/heads/master" ||
+                "$GITHUB_REF_PROTECTED" != "true" ]]; then
+            echo '[BLOCKED] Protected master is required; no provider credential accessed.'
+            exit 1
+          fi
+
+  cloud-live:
+    needs: protected-ref
+    runs-on: ubuntu-latest
+    timeout-minutes: 9
+    # Owner must separately restrict this environment to master only.
+    # Use a different name than the existing repository key: no fallback.
+    environment: aion-live
+    steps:
+      - name: Checkout exact tested revision
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Install existing pinned core dependency without provider credential
+        shell: bash
+        run: |
+          python3 -m venv "$RUNNER_TEMP/aion-live-venv"
+          "$RUNNER_TEMP/aion-live-venv/bin/python" -m pip install --disable-pip-version-check -r requirements-core.txt
+      - name: Run bounded existing live trial with safe public diagnostics
+        shell: bash
+        env:
+          AION_API_KEY: ${{ secrets.AION_LIVE_API_KEY }}
+        run: |
+          "$RUNNER_TEMP/aion-live-venv/bin/python" -m tools.cloud_live_acceptance
