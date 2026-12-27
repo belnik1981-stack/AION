@@ -157,7 +157,8 @@ class OpenAICompatibleProvider(BaseProvider):
         """Classify a 429 without exposing its body or account metadata.
 
         OpenRouter documents ``X-RateLimit-*`` on its own platform limits and
-        ``metadata.provider_code`` on upstream-provider limits when available.
+        ``metadata.provider_code`` or the observed shared-pool limit_source
+        on upstream-provider limits when available.
         Absence of both signals is intentionally ``unknown`` and must stop the
         trial rather than guessing that another request is safe.
         """
@@ -182,8 +183,11 @@ class OpenAICompatibleProvider(BaseProvider):
             error_info = payload.get("error") if isinstance(payload, dict) else None
             metadata = error_info.get("metadata") if isinstance(error_info, dict) else None
             if isinstance(metadata, dict):
-                provider_marker = "provider_code" in metadata
                 limit_source = metadata.get("limit_source")
+                provider_marker = (
+                    "provider_code" in metadata
+                    or limit_source == "upstream_provider_shared_pool"
+                )
                 openrouter_marker = (
                     isinstance(limit_source, str)
                     and limit_source.startswith("openrouter_")
