@@ -175,6 +175,13 @@ def execute():
                 "calls_used=" + str(runtime_budget.get("calls_used", "unknown")),
                 flush=True,
             )
+            for retry in runtime_budget.get("role_rate_limit_retries", []):
+                if isinstance(retry, dict):
+                    role = retry.get("role")
+                    delay = retry.get("retry_after_seconds")
+                    if (role in ("planner", "analyst", "critic", "synthesizer", "verifier")
+                            and type(delay) is int and 0 < delay <= 86400):
+                        print("[ROLE RETRY]", role, "after", delay, "seconds", flush=True)
         if result.get("status") == "error":
             print("[FAIL] MULTI MODEL PIPELINE", flush=True)
             print("[STATUS]", result.get("status"), flush=True)
