@@ -122,6 +122,27 @@ else:
         else:
             raise AssertionError("Platform 429 must stop globally")
 
+    # Real OpenRouter diagnostic from 2026-12-27: provider_code absent.
+    # Only the exact upstream marker is accepted. Platform signals override it.
+    for source, headers, scope in (
+        ("upstream_provider_shared_pool", {"Retry-After": "1"}, "upstream_provider"),
+        ("upstream_provider_shared_pool", {"Retry-After": "1", "X-RateLimit-Remaining": "0"}, "platform"),
+        ("upstream_provider_unrecognized", {"Retry-After": "1"}, "unknown"),
+        ("openrouter_guardrail_rate_limit", {"Retry-After": "1"}, "platform"),
+    ):
+        payload = {"error": {"message": marker, "metadata": {"limit_source": source}}}
+        def source_429(req, timeout):
+            raise HTTPError(req.full_url, 429, "Too Many Requests", headers,
+                            io.BytesIO(json.dumps(payload).encode()))
+        with patch("providers.openai_compatible.urlopen", source_429):
+            try:
+                p.ask("2+2", max_tokens=128)
+            except ProviderRateLimitError as exc:
+                assert (exc.scope, exc.retry_after_seconds) == (scope, 1)
+                assert marker not in str(exc)
+            else:
+                raise AssertionError("429 limit-source classification must stay typed")
+
     def unauthorized(req, timeout):
         raise HTTPError(
             req.full_url, 401, "Unauthorized", {},
