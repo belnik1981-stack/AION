@@ -14,6 +14,7 @@ Bundle проходит fail-closed валидацию и допускается
 
 from datetime import datetime
 import os
+import re
 
 from core.truth import get_execution_limits
 from core.agents import planner, analyst, critic, synthesizer, final_critic_check
@@ -29,6 +30,7 @@ from core.runtime_budget import (
     ExecutionBudget,
     RuntimeLimitError,
     configured_call_limit,
+    current_budget,
     use_budget,
 )
 from providers.base import (
@@ -462,6 +464,12 @@ def _multi_model_pipeline(
         if verdict.startswith("[ОШИБКА"):
             return multi_error("verifier", verdict)
 
+        # The alternate is only enabled for a single trial round. Record the
+        # actual model that completed a role, not the original assignment.
+        execution = current_budget()
+        if execution is not None:
+            for recovery in execution.role_model_fallbacks:
+                assignment[recovery["role"]] = recovery["to_model"]
         round_results.append({
             "round": r + 1,
             "role_assignment": assignment,
@@ -585,10 +593,29 @@ def _run_pipeline_with_budget(
     return _legacy_pipeline(effective_task, task_type, max_iterations, evidence_meta)
 
 
-def _run_pipeline(task: str, *, initial_raw_answers: dict | None = None) -> dict:
+def _run_pipeline(task: str, *, initial_raw_answers: dict | None = None,
+                  role_fallback_model: str | None = None) -> dict:
     limits = get_execution_limits()
     max_iterations = int(limits.get("max_iterations", 2))
-    multi_model = len(_models()) >= 2
+    models = _models()
+    multi_model = len(models) >= 2
+    # Only the automatic, free-only, single-round trial may supply an
+    # alternate. It is role-only, never a third independent raw answer.
+    if role_fallback_model is not None and (
+            len(models) != 2 or not isinstance(initial_raw_answers, dict)
+            or set(initial_raw_answers) != set(models)
+            or os.getenv("AION_FREE_ONLY") != "1"
+            or os.getenv("AION_PROVIDER") != "openai_compatible"
+            or os.getenv("AION_API_URL") != "https://openrouter.ai/api/v1"
+            or os.getenv("AION_MULTI_TEST_ROUNDS") != "1"
+            or not isinstance(role_fallback_model, str)
+            or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._:-]{0,100}:free", role_fallback_model)
+            or role_fallback_model.split("/", 1)[0] in {m.split("/", 1)[0] for m in models}):
+        return {
+            "status": "error", "stage": "model_selection",
+            "detail": "Некорректная резервная модель роли.",
+            "truth_verified": False,
+        }
     try:
         budget = ExecutionBudget(
             timeout_seconds=float(
@@ -596,6 +623,7 @@ def _run_pipeline(task: str, *, initial_raw_answers: dict | None = None) -> dict
                 if multi_model else limits["timeout_seconds"]
             ),
             max_calls=configured_call_limit(),
+            role_fallback_model=role_fallback_model,
         )
     except (KeyError, TypeError, ValueError):
         return {
@@ -642,7 +670,8 @@ def _run_pipeline(task: str, *, initial_raw_answers: dict | None = None) -> dict
     return safe_result
 
 
-def run_pipeline(task: str, *, initial_raw_answers: dict | None = None) -> dict:
+def run_pipeline(task: str, *, initial_raw_answers: dict | None = None,
+                 role_fallback_model: str | None = None) -> dict:
     """Record every safe attempt before any provider call and after its result."""
     try:
         apply_profile()
@@ -654,7 +683,8 @@ def run_pipeline(task: str, *, initial_raw_answers: dict | None = None) -> dict:
             "truth_verified": False,
         }
     try:
-        result = _run_pipeline(task, initial_raw_answers=initial_raw_answers)
+        result = _run_pipeline(task, initial_raw_answers=initial_raw_answers,
+                               role_fallback_model=role_fallback_model)
     except Exception:
         # Keep provider/internal exception text out of the operational journal.
         try:

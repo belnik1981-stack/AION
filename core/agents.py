@@ -111,6 +111,22 @@ def _wait_for_upstream_retry(role: str, exc: ProviderRateLimitError) -> bool:
     return True
 
 
+def _upstream_alternate(role: str, model: str | None, exc: ProviderRateLimitError) -> str | None:
+    """One catalog-selected alternate per trial, in the existing retry slot."""
+    execution = current_budget()
+    if (exc.scope != "upstream_provider" or execution is None
+            or not execution.role_fallback_model or execution.role_model_fallbacks
+            or not model or model == execution.role_fallback_model
+            or execution.calls_used >= execution.max_calls):
+        return None
+    execution.provider_timeout()
+    alternate = execution.role_fallback_model
+    execution.role_model_fallbacks.append({
+        "role": role, "from_model": model, "to_model": alternate,
+    })
+    return alternate
+
+
 def _ask(role: str, content: str, model: str | None = None) -> str:
     prompt = (
         f"{governance_context()}\n\n"
@@ -130,11 +146,13 @@ def _ask(role: str, content: str, model: str | None = None) -> str:
                 raise
             result = ask_llm(prompt, max_tokens=next_budget, model=model)
         except ProviderRateLimitError as exc:
-            # Only the failed role is repeated, with the same prompt/model.
-            # Any second failure escapes to the typed failure handlers.
-            if not _wait_for_upstream_retry(role, exc):
+            # Only the failed role is repeated with the same prompt. A
+            # catalog-selected alternate replaces (never adds to) the retry.
+            # Unknown/platform limits and any second failure stop immediately.
+            alternate = _upstream_alternate(role, model, exc)
+            if alternate is None and not _wait_for_upstream_retry(role, exc):
                 raise
-            result = ask_llm(prompt, max_tokens=budget, model=model)
+            result = ask_llm(prompt, max_tokens=budget, model=alternate or model)
         if not isinstance(result, str) or not result.strip():
             raise ValueError("LLM вернула пустой ответ")
         return result.strip()

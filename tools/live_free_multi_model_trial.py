@@ -52,7 +52,7 @@ def _candidate_models(catalog, requested=None):
     return list(catalog)[:MAX_PREFLIGHT_CANDIDATES]
 
 
-def _collect_two_raw_answers(candidates, explicit=False, attempt=None):
+def _collect_two_raw_answers(candidates, explicit=False, attempt=None, attempted=None):
     """Use the REAL comparison task for readiness and reuse completed answers.
 
     This avoids spending two extra provider requests on easy 2+2 prompts,
@@ -67,6 +67,8 @@ def _collect_two_raw_answers(candidates, explicit=False, attempt=None):
         if _author(mid) in {_author(m) for m in answers}:
             continue
         print("[RAW PREFLIGHT]", mid, flush=True)
+        if attempted is not None:
+            attempted.add(mid)
         outcome = attempt(TEST_TASK, mid)
         if not isinstance(outcome, dict):
             print("[RAW ERROR]", mid, "invalid_status", flush=True)
@@ -153,7 +155,10 @@ def execute():
         # answers downstream, avoiding a redundant request after preflight.
         os.environ["AION_EVIDENCE_BUNDLE"] = ""
         os.environ["AION_DISABLE_REASONING"] = "0"
-        raw_answers = _collect_two_raw_answers(candidates, explicit=bool(requested))
+        attempted = set()
+        raw_answers = _collect_two_raw_answers(
+            candidates, explicit=bool(requested), attempted=attempted
+        )
         if raw_answers is None:
             print("[FAIL] MULTI RAW PREFLIGHT; role execution not started.", flush=True)
             return 4
@@ -162,7 +167,13 @@ def execute():
         os.environ["AION_MODELS"] = ",".join(two)
         print("[PASS] TWO DISTINCT MODEL IDS:", ", ".join(two), flush=True)
         print("[MODE] Two complete initial answers reused; one comparison round.", flush=True)
-        result = run_pipeline(TEST_TASK, initial_raw_answers=raw_answers)
+        # The alternate comes from the same zero-priced catalog, but is not
+        # counted as an independent initial answer. Never retry a known bad
+        # model or silently substitute an explicitly requested pair.
+        fallback = next((mid for mid in catalog if mid not in attempted
+                         and _author(mid) not in {_author(m) for m in attempted}), None)
+        kwargs = {"role_fallback_model": fallback} if fallback and not requested else {}
+        result = run_pipeline(TEST_TASK, initial_raw_answers=raw_answers, **kwargs)
         if not isinstance(result, dict):
             print("[FAIL] Pipeline returned invalid result.", flush=True)
             return 1
@@ -175,6 +186,13 @@ def execute():
                 "calls_used=" + str(runtime_budget.get("calls_used", "unknown")),
                 flush=True,
             )
+            for recovery in runtime_budget.get("role_model_fallbacks", []):
+                if (isinstance(recovery, dict)
+                        and recovery.get("role") in ("planner", "analyst", "critic", "synthesizer", "verifier")
+                        and recovery.get("from_model") in two
+                        and fallback and recovery.get("to_model") == fallback):
+                    print("[ROLE FALLBACK]", recovery["role"], recovery["from_model"],
+                          "->", fallback, flush=True)
             for retry in runtime_budget.get("role_rate_limit_retries", []):
                 if isinstance(retry, dict):
                     role = retry.get("role")
@@ -222,11 +240,23 @@ def execute():
         )
         assignments = rounds[0].get("role_assignment") if accepted_round else None
         expected_roles = {"planner", "analyst", "critic", "synthesizer", "verifier"}
-        valid_roles = (
-            isinstance(assignments, dict)
-            and set(assignments) == expected_roles
-            and set(assignments.values()) == set(two)
-        )
+        expected = dict(zip(
+            ("planner", "analyst", "critic", "synthesizer", "verifier"),
+            (two[0], two[1], two[0], two[1], two[0]),
+        ))
+        recoveries = runtime_budget.get("role_model_fallbacks", []) if isinstance(runtime_budget, dict) else []
+        valid_recovery = recoveries == []
+        if fallback and not requested and isinstance(recoveries, list) and len(recoveries) == 1:
+            recovery = recoveries[0]
+            if isinstance(recovery, dict):
+                role = recovery.get("role")
+                if (isinstance(role, str) and role in expected
+                        and recovery.get("from_model") == expected[role]
+                        and recovery.get("to_model") == fallback):
+                    expected[role] = fallback
+                    valid_recovery = True
+        valid_roles = (valid_recovery and isinstance(assignments, dict)
+                       and set(assignments) == expected_roles and assignments == expected)
         if valid_roles:
             print("[ROLES]", ", ".join(
                 role + "=" + assignments[role]

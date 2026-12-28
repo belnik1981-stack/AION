@@ -37,6 +37,7 @@ RAW_ERROR = re.compile(
     r"runtime_deadline_exceeded|runtime_call_limit_exceeded)(?: HTTP ([1-5][0-9]{2}))?\s*"
 )
 ROLE_RETRY = re.compile(r"\[ROLE RETRY\] (" + "|".join(ROLE_NAMES) + r") after ([1-9][0-9]{0,4}) seconds")
+ROLE_FALLBACK = re.compile(r"\[ROLE FALLBACK\] (" + "|".join(ROLE_NAMES) + r") (" + MODEL + r") -> (" + MODEL + r")")
 STAGE = re.compile(r"\[STAGE\] (" + "|".join(ROLE_NAMES) +
                    r"|raw_multi_model|model_contract|verification_or_rotation|runtime_limits|input_safety|unknown)")
 SCOPE = re.compile(r"\[RATE LIMIT SCOPE\] (upstream_provider|platform|unknown)")
@@ -56,7 +57,7 @@ def _public_summary(output, key):
         if line in SAFE_MARKERS:
             safe.append(line)
         elif (PAIR.fullmatch(line) or RAW_ERROR.fullmatch(line)
-                or ROLE_RETRY.fullmatch(line) or STAGE.fullmatch(line)
+                or ROLE_RETRY.fullmatch(line) or ROLE_FALLBACK.fullmatch(line) or STAGE.fullmatch(line)
                 or SCOPE.fullmatch(line)):
             safe.append(line)
         elif re.fullmatch(r"\[FAIL\] Catalog HTTP [1-5][0-9]{2}", line):
