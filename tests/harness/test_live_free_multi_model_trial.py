@@ -122,7 +122,7 @@ answers, calls, log = collect({
 assert answers is None and calls == [TWO] and "invalid_response" in log
 
 
-def run_driver(status="ok", *, same_raw=False, bad_model_contract=False):
+def run_driver(status="ok", *, same_raw=False, bad_model_contract=False, recovery=None, explicit=False):
     seen = []
     def raw(task, mid):
         seen.append(("raw", mid, task))
@@ -130,7 +130,7 @@ def run_driver(status="ok", *, same_raw=False, bad_model_contract=False):
             "status": "ok",
             "answer": "Same answer" if same_raw else "Answer of " + mid,
         }
-    def pipeline(task, *, initial_raw_answers=None):
+    def pipeline(task, *, initial_raw_answers=None, role_fallback_model=None):
         models = os.environ["AION_MODELS"].split(",")
         seen.append(("pipeline", tuple(models), task))
         assert os.environ["AION_FREE_ONLY"] == "1"
@@ -140,7 +140,14 @@ def run_driver(status="ok", *, same_raw=False, bad_model_contract=False):
             mid: ("Same answer" if same_raw else "Answer of " + mid)
             for mid in models
         }
+        if recovery:
+            assert role_fallback_model == (None if explicit else THREE)
+        assignment = {"planner": models[0], "analyst": models[1], "critic": models[0],
+                      "synthesizer": models[1], "verifier": models[0]}
+        if recovery:
+            assignment["analyst"] = recovery["to_model"]
         return {
+            "runtime_budget": {"role_model_fallbacks": [recovery] if recovery else []},
             "status": status,
             "mode": "multi_model_role_rotation",
             "independent_model_count": 1 if bad_model_contract else 2,
@@ -155,21 +162,18 @@ def run_driver(status="ok", *, same_raw=False, bad_model_contract=False):
             "rotations_used": 1,
             "rounds": [{
                 "accepted": status == "ok",
-                "role_assignment": {
-                    "planner": models[0], "analyst": models[1], "critic": models[0],
-                    "synthesizer": models[1], "verifier": models[0],
-                },
+                "role_assignment": assignment,
             }],
             "stage": "verifier" if status != "ok" else None,
             "detail": "Verification failed" if status != "ok" else None,
         }
     with patch.dict(os.environ, {
         "AION_API_KEY": "synthetic",
-        "AION_MODELS": "",
+        "AION_MODELS": ONE + "," + TWO if explicit else "",
         "AION_FREE_ONLY": "0",
         "AION_DISABLE_REASONING": "1",
     }):
-        with patch.object(multi, "catalog_candidates", lambda key: [ONE, TWO]), \
+        with patch.object(multi, "catalog_candidates", lambda key: [ONE, TWO, THREE]), \
              patch.object(multi, "_raw_answer_attempt", raw), \
              patch.object(multi, "run_pipeline", pipeline), \
              patch("sys.stdout", new_callable=io.StringIO) as out:
@@ -198,6 +202,18 @@ assert "[STAGE] verifier" in log and "[DETAIL] Verification failed" in log
 code, calls, log = run_driver(bad_model_contract=True)
 assert code == 1 and "[FAIL] Model independence contract not met." in log
 
+
+# Role-only alternate must be the catalog-selected third author and be
+# correctly attributed; it is not counted as a third independent answer.
+recovery = {"role": "analyst", "from_model": TWO, "to_model": THREE}
+code, calls, log = run_driver(recovery=recovery)
+assert code == 0 and "[ROLE FALLBACK] analyst" in log and "analyst=" + THREE in log
+code, _, log = run_driver(recovery={**recovery, "from_model": ONE})
+assert code == 1
+code, _, log = run_driver(recovery={**recovery, "to_model": FOUR})
+assert code == 1
+code, _, log = run_driver(recovery=recovery, explicit=True)
+assert code == 1
 
 # A claimed "OK" with a bad or missing initial raw result must be rejected.
 def bad_pipeline(task, *, initial_raw_answers=None):

@@ -220,4 +220,63 @@ assert recovered["raw_answers"] == prepared and recovered["truth_verified"] is F
 assert recovered["runtime_budget"]["calls_used"] == 6
 assert recovered["runtime_budget"]["role_rate_limit_retries"] == [{"role": "analyst", "retry_after_seconds": 1}]
 
+# Auto-catalog trial: replace, rather than add to, the existing retry.
+# The successful raw outputs are kept, role provenance records the actual
+# model and a failure of the replacement never triggers a third call.
+prepared = {"alpha/one:free": "Independent A", "beta/two:free": "Independent B"}
+alternate = "gamma/three:free"
+class AlternateProvider:
+    def __init__(self, model):
+        self.model = model
+    def ask(self, prompt, max_tokens=None):
+        instruction = prompt.split("\n\nРОЛЬ:\n", 1)[1].split("\n\nРАБОЧИЙ МАТЕРИАЛ:\n", 1)[0]
+        role = next(name for name, text in agents.ROLE_INSTRUCTIONS.items() if text == instruction)
+        role_calls.append((role, self.model, prompt, max_tokens))
+        if role == failed_role and self.model != alternate:
+            raise initial_failure
+        if role == failed_role and self.model == alternate and alternate_failure:
+            raise alternate_failure
+        return "OK" if role == "verifier" else role + " result"
+
+settings = {
+    "AION_MODELS": ",".join(prepared), "AION_EVIDENCE_BUNDLE": "",
+    "AION_MULTI_TEST_ROUNDS": "1", "AION_MAX_LLM_CALLS": "6",
+    "AION_FREE_ONLY": "1", "AION_PROVIDER": "openai_compatible",
+    "AION_API_URL": "https://openrouter.ai/api/v1",
+}
+for failed_role, initial_failure, alternate_failure, expected_status, expected_count in (
+    ("analyst", upstream(), None, "ok", 6),
+    ("planner", upstream(None), None, "ok", 6),
+    ("verifier", upstream(), None, "ok", 6),
+    ("analyst", upstream(), upstream(), "error", 3),
+    ("analyst", ProviderRateLimitError("PRIVATE", scope="platform", retry_after_seconds=1), None, "error", 2),
+    ("analyst", ProviderRateLimitError("PRIVATE", scope="unknown", retry_after_seconds=1), None, "error", 2),
+):
+    role_calls.clear()
+    with patch.dict(os.environ, settings), patch.object(
+        llm, "create_provider", side_effect=lambda model=None, timeout=None: AlternateProvider(model)
+    ), patch.object(agents, "sleep") as sleep_mock, patch.object(pipeline, "add_episodic_event", return_value=None):
+        result = pipeline.run_pipeline("Compare claims.", initial_raw_answers=prepared, role_fallback_model=alternate)
+    assert result["status"] == expected_status, result
+    assert result["raw_answers"] == prepared and result["truth_verified"] is False
+    assert result["runtime_budget"]["calls_used"] == len(role_calls) == expected_count
+    sleep_mock.assert_not_called()
+    if initial_failure.scope == "upstream_provider":
+        calls = [c for c in role_calls if c[0] == failed_role]
+        assert len(calls) == 2 and calls[1][1] == alternate and calls[0][2:] == calls[1][2:]
+        assert result["runtime_budget"]["role_model_fallbacks"] == [{
+            "role": failed_role, "from_model": calls[0][1], "to_model": alternate,
+        }]
+        if expected_status == "ok":
+            assert result["rounds"][0]["role_assignment"][failed_role] == alternate
+            assert result["independent_model_count"] == 2
+    else:
+        assert not result["runtime_budget"]["role_model_fallbacks"]
+
+for invalid in ("beta/another:free", "gamma/paid", "openrouter/free"):
+    with patch.dict(os.environ, settings), patch.object(llm, "create_provider") as provider:
+        result = pipeline.run_pipeline("Compare claims.", initial_raw_answers=prepared, role_fallback_model=invalid)
+    assert result["status"] == "error" and result["stage"] == "model_selection"
+    provider.assert_not_called()
+
 print("[PASS] Global runtime deadline, model and LLM-call budgets fail closed")

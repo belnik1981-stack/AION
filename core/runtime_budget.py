@@ -50,6 +50,8 @@ class ExecutionBudget:
     calls_used: int = 0
     stop_reason: str | None = None
     role_rate_limit_retries: list[dict] = field(default_factory=list, init=False)
+    role_fallback_model: str | None = None
+    role_model_fallbacks: list[dict] = field(default_factory=list, init=False)
 
     def __post_init__(self) -> None:
         if self.timeout_seconds <= 0:
@@ -95,6 +97,7 @@ class ExecutionBudget:
             "remaining_seconds": round(remaining, 3),
             "stop_reason": self.stop_reason,
             "role_rate_limit_retries": [dict(item) for item in self.role_rate_limit_retries],
+            "role_model_fallbacks": [dict(item) for item in self.role_model_fallbacks],
         }
 
 

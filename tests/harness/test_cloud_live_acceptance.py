@@ -72,6 +72,12 @@ class CloudTest(unittest.TestCase):
         self.assertIn("HTTP 429", log)
         self.assertIn("[STAGE] analyst", log)
 
+    def test_role_fallback_diagnostic_is_allowlisted(self):
+        good = "[ROLE FALLBACK] analyst foo/one:free -> bar/three:free"
+        for bad in (good + " private", "[ROLE FALLBACK] analyst foo/one:free -> paid/model",
+                    "[ROLE FALLBACK] analyst " + KEY + " -> bar/three:free"):
+            self.assertEqual(cloud._public_summary(good + "\n" + bad, KEY), [good])
+
     def test_timeout_no_output_or_repeat(self):
         with patch.dict(os.environ, {"AION_API_KEY": KEY}, clear=True), \
                 patch.object(cloud.subprocess, "run", side_effect=subprocess.TimeoutExpired(
