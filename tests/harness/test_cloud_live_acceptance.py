@@ -78,6 +78,20 @@ class CloudTest(unittest.TestCase):
                     "[ROLE FALLBACK] analyst " + KEY + " -> bar/three:free"):
             self.assertEqual(cloud._public_summary(good + "\n" + bad, KEY), [good])
 
+    def test_role_failure_reason_does_not_leak_untrusted_detail(self):
+        good = [
+            "[DETAIL] [ОШИБКА:analyst] provider_rate_limited scope=upstream_provider retry_after_seconds=1",
+            "[DETAIL] [ОШИБКА:critic] provider_response_truncated",
+            "[DETAIL] [ОШИБКА:planner] provider_http_400",
+            "[DETAIL] [ОШИБКА:verifier] runtime_call_limit_exceeded",
+            "[DETAIL] [ОШИБКА:synthesizer] provider_rate_limited",
+        ]
+        bad = [good[0] + " " + KEY, good[1] + " model text",
+               "[DETAIL] [ОШИБКА:analyst] arbitrary provider text",
+               "[DETAIL] [ОШИБКА:analyst] provider_rate_limited scope=secret",
+               "[DETAIL] model output", "[DETAIL] [ОШИБКА:analyst] provider_http_999"]
+        self.assertEqual(cloud._public_summary("\n".join(good + bad), KEY), good)
+
     def test_timeout_no_output_or_repeat(self):
         with patch.dict(os.environ, {"AION_API_KEY": KEY}, clear=True), \
                 patch.object(cloud.subprocess, "run", side_effect=subprocess.TimeoutExpired(
