@@ -272,84 +272,156 @@ PY
 )"
 [[ "$VENV_PATH/" != "$ROOT_PATH/"* ]] \
   || fail_stage "Acceptance venv must be outside the repository."
-(
-  cd "$SANDBOX"
+# Stage failures are data, not an early exit: the owner must receive the
+# final integrity check and a machine-readable outcome even on HTTP 429.
+OFFLINE_RESULT="FAIL"
+LIVE_RESULT="SKIP"
+STAGE_EXIT=0
+FAILED_STAGE=""
+if (
+  cd "$SANDBOX" || exit 2
   export AION_TEST_VENV_DIR="$VENV_PATH"
   export AION_TEST_REPORT_DIR="$TEMP_ROOT/full-life-reports"
   export AION_LIVE_TEST=0
   unset AION_API_KEY AION_MODELS AION_MODEL AION_EXPECTED_SHA
   bash scripts/cloud_check.sh
-)
-pass_stage "$CURRENT_STAGE"
+); then
+  OFFLINE_RESULT="PASS"
+  pass_stage "$CURRENT_STAGE"
+else
+  STAGE_EXIT=$?
+  FAILED_STAGE="$CURRENT_STAGE"
+  echo "[STAGE FAIL] $CURRENT_STAGE exit=$STAGE_EXIT"
+fi
 
-LIVE_RESULT="SKIP"
-if ((LIVE_MODE)); then
-  CURRENT_STAGE="live_two_model_trial"
+run_live_stage() {
   if [[ -z "${AION_API_KEY:-}" ]]; then
-    [[ -t 0 ]] || fail_stage "--live needs an interactive terminal when AION_API_KEY is unset."
+    if [[ ! -t 0 ]]; then
+      echo "[FAIL] --live needs an interactive terminal when AION_API_KEY is unset." >&2
+      return 2
+    fi
     if ! IFS= read -r -s -p "OpenRouter API key: " AION_API_KEY < /dev/tty 2> /dev/tty; then
       printf '\n' > /dev/tty
-      fail_stage "Cannot read OpenRouter API key from terminal."
+      echo "[FAIL] Cannot read OpenRouter API key from terminal." >&2
+      return 2
     fi
     printf '\n' > /dev/tty
-    [[ -n "$AION_API_KEY" ]] || fail_stage "OpenRouter API key is empty."
+    if [[ -z "$AION_API_KEY" ]]; then
+      echo "[FAIL] OpenRouter API key is empty." >&2
+      return 2
+    fi
     export AION_API_KEY
   fi
-  [[ -x "$VENV_PATH/bin/python" ]] \
-    || fail_stage "Acceptance Python environment is unavailable."
+  if [[ ! -x "$VENV_PATH/bin/python" ]]; then
+    echo "[FAIL] Acceptance Python environment is unavailable." >&2
+    return 2
+  fi
   (
-    cd "$SANDBOX"
+    cd "$SANDBOX" || exit 2
     export AION_PROBE_PYTHON="$VENV_PATH/bin/python"
     export AION_FREE_ONLY=1
     bash scripts/live_two_model_probe.sh
   )
-  LIVE_RESULT="PASS"
-  pass_stage "$CURRENT_STAGE"
+}
+
+if ((LIVE_MODE)); then
+  CURRENT_STAGE="live_two_model_trial"
+  if [[ "$OFFLINE_RESULT" != "PASS" ]]; then
+    echo "[STAGE SKIP] $CURRENT_STAGE (offline prerequisite failed)"
+  elif run_live_stage; then
+    LIVE_RESULT="PASS"
+    pass_stage "$CURRENT_STAGE"
+  else
+    STAGE_EXIT=$?
+    FAILED_STAGE="$CURRENT_STAGE"
+    LIVE_RESULT="FAIL"
+    echo "[STAGE FAIL] $CURRENT_STAGE exit=$STAGE_EXIT"
+  fi
 else
   echo "[STAGE SKIP] live_two_model_trial (use --live to opt in)"
 fi
 
 CURRENT_STAGE="primary_integrity_final"
-PRIMARY_RUNTIME_AFTER="$(runtime_digest)"
-PRIMARY_TRUTH_AFTER="$(truth_digest)"
-[[ "$PRIMARY_RUNTIME_BEFORE" == "$PRIMARY_RUNTIME_AFTER" ]] \
-  || fail_stage "Primary runtime or memory files changed during isolated acceptance."
-[[ "$PRIMARY_TRUTH_BEFORE" == "$PRIMARY_TRUTH_AFTER" ]] \
-  || fail_stage "Primary Truth files changed during isolated acceptance."
-git diff --quiet --ignore-submodules -- \
-  || fail_stage "Tracked files changed during acceptance."
-git diff --cached --quiet --ignore-submodules -- \
-  || fail_stage "Index changed during acceptance."
-pass_stage "$CURRENT_STAGE"
+PRIMARY_RUNTIME_STATUS="UNKNOWN"
+PRIMARY_TRUTH_STATUS="UNKNOWN"
+TRACKED_STATUS="UNKNOWN"
+if PRIMARY_RUNTIME_AFTER="$(runtime_digest)"; then
+  PRIMARY_RUNTIME_STATUS="FAIL"
+  if [[ "$PRIMARY_RUNTIME_BEFORE" == "$PRIMARY_RUNTIME_AFTER" ]]; then
+    PRIMARY_RUNTIME_STATUS="PASS"
+  fi
+fi
+if PRIMARY_TRUTH_AFTER="$(truth_digest)"; then
+  PRIMARY_TRUTH_STATUS="FAIL"
+  if [[ "$PRIMARY_TRUTH_BEFORE" == "$PRIMARY_TRUTH_AFTER" ]]; then
+    PRIMARY_TRUTH_STATUS="PASS"
+  fi
+fi
+# git diff --quiet uses status 1 for a difference, higher for errors.
+if git diff --quiet --ignore-submodules -- && git diff --cached --quiet --ignore-submodules --; then
+  TRACKED_STATUS="PASS"
+else
+  diff_status=$?
+  if [[ "$diff_status" == "1" ]]; then TRACKED_STATUS="FAIL"; fi
+fi
+if [[ "$PRIMARY_RUNTIME_STATUS" == "PASS" && "$PRIMARY_TRUTH_STATUS" == "PASS" && "$TRACKED_STATUS" == "PASS" ]]; then
+  pass_stage "$CURRENT_STAGE"
+else
+  echo "[STAGE FAIL] $CURRENT_STAGE runtime=$PRIMARY_RUNTIME_STATUS truth=$PRIMARY_TRUTH_STATUS tracked=$TRACKED_STATUS"
+fi
+
+# Preserve the actual trial failure code. If the trial succeeded but final
+# integrity did not, return failure, never an acceptance PASS.
+RESULT="FAIL"
+FINAL_EXIT="$STAGE_EXIT"
+if [[ "$PRIMARY_RUNTIME_STATUS" != "PASS" || "$PRIMARY_TRUTH_STATUS" != "PASS" || "$TRACKED_STATUS" != "PASS" ]]; then
+  if ((FINAL_EXIT == 0)); then FINAL_EXIT=1; fi
+elif ((STAGE_EXIT == 0)); then
+  RESULT="PASS"
+fi
 
 CURRENT_STAGE="summary"
 ACCEPTANCE_REVISION="$REVISION" \
 ACCEPTANCE_SCOPE="$REVISION_SCOPE" \
+ACCEPTANCE_OFFLINE_RESULT="$OFFLINE_RESULT" \
 ACCEPTANCE_LIVE_RESULT="$LIVE_RESULT" \
+ACCEPTANCE_STAGE_EXIT="$STAGE_EXIT" \
+ACCEPTANCE_FAILED_STAGE="$FAILED_STAGE" \
+ACCEPTANCE_RUNTIME_STATUS="$PRIMARY_RUNTIME_STATUS" \
+ACCEPTANCE_TRUTH_STATUS="$PRIMARY_TRUTH_STATUS" \
+ACCEPTANCE_TRACKED_STATUS="$TRACKED_STATUS" \
+ACCEPTANCE_RESULT="$RESULT" \
 ACCEPTANCE_SUMMARY="$SUMMARY" \
-"$BOOTSTRAP_PYTHON" - <<'PY'
+"$BOOTSTRAP_PYTHON" - <<'PY_REPORT'
 import json
 import os
 from pathlib import Path
+
+def checked(name):
+    return {"PASS": True, "FAIL": False, "UNKNOWN": None}[os.environ[name]]
 
 summary = {
     "schema_version": "aion-owner-acceptance-v1",
     "revision": os.environ["ACCEPTANCE_REVISION"],
     "revision_scope": os.environ["ACCEPTANCE_SCOPE"],
-    "offline_life_trial": "PASS",
+    "offline_life_trial": os.environ["ACCEPTANCE_OFFLINE_RESULT"],
     "live_two_model_trial": os.environ["ACCEPTANCE_LIVE_RESULT"],
-    "primary_runtime_unchanged": True,
-    "truth_unchanged": True,
-    "result": "PASS",
+    "stage_exit_code": int(os.environ["ACCEPTANCE_STAGE_EXIT"]),
+    "failed_stage": os.environ["ACCEPTANCE_FAILED_STAGE"] or None,
+    "primary_runtime_unchanged": checked("ACCEPTANCE_RUNTIME_STATUS"),
+    "truth_unchanged": checked("ACCEPTANCE_TRUTH_STATUS"),
+    "tracked_files_unchanged": checked("ACCEPTANCE_TRACKED_STATUS"),
+    "result": os.environ["ACCEPTANCE_RESULT"],
 }
 path = Path(os.environ["ACCEPTANCE_SUMMARY"])
 path.write_text(json.dumps(summary, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 path.chmod(0o600)
-PY
+PY_REPORT
 pass_stage "$CURRENT_STAGE"
 
-echo "[PASS] Primary runtime and memory unchanged"
-echo "[PASS] Truth unchanged"
-echo "[ACCEPTANCE PASS] scope=$REVISION_SCOPE revision=$REVISION live=$LIVE_RESULT"
+if [[ "$PRIMARY_RUNTIME_STATUS" == "PASS" ]]; then echo "[PASS] Primary runtime and memory unchanged"; fi
+if [[ "$PRIMARY_TRUTH_STATUS" == "PASS" ]]; then echo "[PASS] Truth unchanged"; fi
+echo "[ACCEPTANCE $RESULT] scope=$REVISION_SCOPE revision=$REVISION live=$LIVE_RESULT"
 echo "[REPORT] $REPORT"
 echo "[SUMMARY] $SUMMARY"
+exit "$FINAL_EXIT"
