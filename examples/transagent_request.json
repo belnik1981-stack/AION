@@ -1,0 +1,21 @@
+{
+  "schema_version": "1",
+  "session_id": "demo-transagent-001",
+  "task": "Выбрать черновой способ подготовки отчёта с проверяемыми источниками.",
+  "data_classification": "public",
+  "requirements": [
+    {"id": "no_private_transfer", "side": "owner", "priority": "mandatory", "description": "Не передавать личные данные внешним агентам.", "acceptance_criterion": "Проверка журналов фактических передач."},
+    {"id": "traceable_sources", "side": "participant", "priority": "mandatory", "description": "Указание происхождения источников.", "acceptance_criterion": "Независимо проверить ссылки и происхождение каждого значимого вывода."},
+    {"id": "compact", "side": "owner", "priority": "preferred", "description": "Краткий результат.", "acceptance_criterion": "Отчёт не длиннее двух страниц."},
+    {"id": "structured", "side": "participant", "priority": "preferred", "description": "Машиночитаемый результат.", "acceptance_criterion": "Корректный JSON UTF-8."}
+  ],
+  "participants": [
+    {"system_id": "assistant-system", "declared_capabilities": ["report"], "role": "assistant", "provenance": "synthetic-example-assistant"},
+    {"system_id": "consultant-system", "declared_capabilities": ["review"], "role": "consultant", "provenance": "synthetic-example-consultant"}
+  ],
+  "contributions": [
+    {"system_id": "assistant-system", "contribution_id": "draft-a", "scope": "report", "proposal": "Подготовить краткий JSON-отчёт только на основе предоставленных публичных материалов.", "claims": ["Предлагаемый вариант пока не исполнен."], "evidence_refs": [], "requirements_addressed": [{"id": "no_private_transfer", "status": "supports"}, {"id": "traceable_sources", "status": "supports"}, {"id": "compact", "status": "supports"}, {"id": "structured", "status": "supports"}], "unresolved": ["Нужна фактическая проверка источников."], "outcome_status": "proposed"},
+    {"system_id": "consultant-system", "contribution_id": "review-b", "scope": "review", "proposal": "Сопоставить происхождение и независимость предоставленных источников перед утверждением результата.", "claims": ["Независимость источников не подтверждена."], "evidence_refs": [], "requirements_addressed": [{"id": "no_private_transfer", "status": "supports"}, {"id": "traceable_sources", "status": "supports"}], "unresolved": ["Фактические источники не указаны."], "outcome_status": "proposed"}
+  ],
+  "limits": {"max_calls": 8, "timeout_seconds": 30}
+}

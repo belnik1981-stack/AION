@@ -112,6 +112,9 @@ jobs:
       - name: Run global runtime budget regression
         run: python tests/harness/test_runtime_budget.py
 
+      - name: Verify isolated transagent advisory contract
+        run: python tests/harness/test_transagent_runtime.py
+
       - name: Run crash-safe storage fault injection
         run: python tests/harness/test_crash_safe_storage.py
 
