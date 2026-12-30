@@ -8,6 +8,7 @@ on:
       - 'tests/integration/transagent_peers/**'
       - 'core/transagent.py'
       - 'core/transagent_guard.py'
+      - 'core/transagent_sync.py'
       - '.github/workflows/transagent-external-exchange.yml'
   workflow_dispatch:
 
@@ -38,3 +39,5 @@ jobs:
         run: python -m tests.integration.test_transagent_external_exchange
       - name: Verify guarded reception and fail-closed incident journal
         run: python -m tests.integration.test_transagent_external_exchange --guarded
+      - name: Verify synchronized local-only admission of external peer proposals
+        run: python -m tests.integration.test_transagent_external_exchange --synchronized

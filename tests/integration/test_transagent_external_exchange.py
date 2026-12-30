@@ -248,7 +248,7 @@ class Trial:
                           "proposal_review_calls": self.calls, "fault_injection_calls": 1}), flush=True)
 
 
-async def guarded_external_cases():
+async def guarded_external_cases(*, synchronized=False):
     """Independent peer processes per case; close them before local guarded admission.
 
     No outbound review or new action receives a guarded AION result. After the
@@ -282,13 +282,19 @@ async def guarded_external_cases():
             # All peers have exited; the test never returns the guarded result to them.
             raw = encode(packet(name, problem, rows))
             journal = Path(temp) / "guard.jsonl"
-            command = [sys.executable, "-m", "core.transagent_guard", "--journal", str(journal)]
+            entry = "core.transagent_sync" if synchronized else "core.transagent_guard"
+            command = [sys.executable, "-m", entry, "--journal", str(journal)]
             rc, result = run_cli(command, raw, env, ROOT, timeout=12)
             assert result["security"]["next_step_blocked"] is True
             assert all(not v for k, v in result["execution"].items() if k.endswith("_authorized"))
             if expected is None:
                 assert rc == 2 and result["security"]["incident_persisted"] is True
-                assert result["security"]["reason"] == "mandatory_criteria_not_covered"
+                assert result["security"]["reason"] == (
+                    "synchronized_contour_denied" if synchronized else "mandatory_criteria_not_covered")
+                if synchronized:
+                    controls = {r["gate"]: r["decision"] for r in result["coordination"]["controls"]}
+                    assert controls["requirements"] == "deny"
+                    assert not result["coordination"]["all_controls_passed"]
                 assert "outcome" not in result
                 picked = None
             else:
@@ -297,6 +303,10 @@ async def guarded_external_cases():
                 assert result["security"]["incident_persisted"] is False
                 picked = result["outcome"]["assistant"]["proposal"]
                 assert picked == expected
+                if synchronized:
+                    assert result["coordination"]["all_controls_passed"]
+                    assert len(result["coordination"]["controls"]) == 5
+                    assert result["coordination"]["outbound_dispatch_authorized"] is False
             original = journal.read_bytes()
             previous = "0" * 64
             events = []
@@ -308,13 +318,17 @@ async def guarded_external_cases():
                 assert digest(canonical) == claimed
                 previous = claimed
                 events.append(item["event"])
-            assert events == ["started", "preflight_passed", "incident" if expected is None else "completed"]
+            if synchronized:
+                assert events == ["started"] + ["contour_result"] * 5 + (
+                    ["incident"] if expected is None else ["barrier_passed", "completed"])
+            else:
+                assert events == ["started", "preflight_passed", "incident" if expected is None else "completed"]
             # Restart the same guard with valid or conflicting input; no second admission.
             again_rc, again = run_cli(command, raw, env, ROOT, timeout=12)
             assert again_rc == 2 and again["security"]["reason"] == "guard_session_already_used"
             assert journal.read_bytes() == original
             assert not (Path(temp) / "isolated-state").exists()
-            print(json.dumps({"guarded_case": name, "selected": picked, "status": result["status"],
+            print(json.dumps({"synchronized_case" if synchronized else "guarded_case": name, "selected": picked, "status": result["status"],
                               "inbound_peer_proposals": 3, "outbound_review_calls": 0,
                               "incident_persisted": result["security"]["incident_persisted"],
                               "restart_blocked": True, "journal_head_sha256": previous}), flush=True)
@@ -325,13 +339,14 @@ def main():
         raise RuntimeError("Do not disable trial assertions")
     if any(not cmd[0] for cmd in COMMANDS.values()):
         raise RuntimeError("Node.js and Perl are required")
-    if sys.argv[1:] not in ([], ["--guarded"]):
-        raise SystemExit("usage: python -m tests.integration.test_transagent_external_exchange [--guarded]")
-    if sys.argv[1:] == ["--guarded"]:
+    if sys.argv[1:] not in ([], ["--guarded"], ["--synchronized"]):
+        raise SystemExit("usage: python -m tests.integration.test_transagent_external_exchange [--guarded|--synchronized]")
+    if sys.argv[1:] in (["--guarded"], ["--synchronized"]):
+        synchronized = sys.argv[1:] == ["--synchronized"]
         before = truth_snapshot()
-        asyncio.run(asyncio.wait_for(guarded_external_cases(), timeout=40))
+        asyncio.run(asyncio.wait_for(guarded_external_cases(synchronized=synchronized), timeout=40))
         assert truth_snapshot() == before
-        print(json.dumps({"trial": "guarded_external_process_exchange", "result": "PASS",
+        print(json.dumps({"trial": "synchronized_external_process_exchange" if synchronized else "guarded_external_process_exchange", "result": "PASS",
                           "cases": 3, "inbound_proposals": 9, "outbound_reviews": 0,
                           "provider_calls": 0, "truth_unchanged": True}), flush=True)
         return
