@@ -1,6 +1,7 @@
 """Exercise the owner launcher without network, API calls, or project memory."""
 
 import errno
+import json
 import os
 from pathlib import Path
 import pty
@@ -97,12 +98,15 @@ with tempfile.TemporaryDirectory() as temp_dir:
         "#!/usr/bin/env bash\nset -eu\n"
         "if printenv AION_EXPECTED_SHA >/dev/null; then exit 99; fi\n"
         "if printenv AION_API_KEY >/dev/null; then exit 98; fi\n"
+        'if [[ "${TEST_OFFLINE_EXIT:-0}" != 0 ]]; then exit "$TEST_OFFLINE_EXIT"; fi\n'
         "echo '[PASS] OFFLINE LIFE TRIAL'\n",
         encoding="utf-8",
     )
     (project / "scripts" / "live_two_model_probe.sh").write_text(
         "#!/usr/bin/env bash\nset -eu\n"
         '[[ "${AION_API_KEY:-}" == synthetic && "${AION_FREE_ONLY:-}" == 1 ]]\n'
+        'if [[ -n "${TEST_LIVE_MUTATION:-}" ]]; then echo changed > "$TEST_LIVE_MUTATION"; fi\n'
+        'if [[ "${TEST_LIVE_EXIT:-0}" != 0 ]]; then exit "$TEST_LIVE_EXIT"; fi\n'
         "echo '[PASS] LIVE STUB'\n",
         encoding="utf-8",
     )
@@ -145,7 +149,13 @@ with tempfile.TemporaryDirectory() as temp_dir:
     assert "live=SKIP" in accepted.stdout
     assert "Primary runtime and memory unchanged" in accepted.stdout
     assert memory.read_bytes() == before
-    assert list(report_dir.glob("owner-acceptance-*.json"))
+    first_reports = list(report_dir.glob("owner-acceptance-*.json"))
+    assert len(first_reports) == 1
+    first = json.loads(first_reports[0].read_text())
+    assert first["result"] == "PASS" and first["live_two_model_trial"] == "SKIP"
+    assert first["stage_exit_code"] == 0 and first["failed_stage"] is None
+    assert first["primary_runtime_unchanged"] and first["truth_unchanged"]
+    assert first["tracked_files_unchanged"] is True
     assert not list(temp_root.glob("aion-owner-acceptance.*"))
 
     protected_report_env = dict(env)
@@ -212,6 +222,69 @@ with tempfile.TemporaryDirectory() as temp_dir:
     assert memory.read_bytes() == before
     assert all(b"synthetic" not in path.read_bytes()
                for path in report_dir.glob("owner-acceptance-*"))
+    assert not list(temp_root.glob("aion-owner-acceptance.*"))
+
+    def failed_stage(test_env, expected_exit, offline, live):
+        old = set(report_dir.glob("owner-acceptance-*.json"))
+        result = run("scripts/owner_acceptance_test.sh", "--local-revision", "--live",
+                     cwd=project, env=test_env)
+        assert result.returncode == expected_exit, result.stdout
+        assert "[ACCEPTANCE PASS]" not in result.stdout, result.stdout
+        assert "[STAGE PASS] primary_integrity_final" in result.stdout, result.stdout
+        reports = set(report_dir.glob("owner-acceptance-*.json")) - old
+        assert len(reports) == 1, result.stdout
+        summary = json.loads(reports.pop().read_text())
+        assert summary["result"] == "FAIL", summary
+        assert summary["offline_life_trial"] == offline, summary
+        assert summary["live_two_model_trial"] == live, summary
+        assert summary["primary_runtime_unchanged"] is True, summary
+        assert summary["truth_unchanged"] is True, summary
+        assert summary["stage_exit_code"] == expected_exit, summary
+        assert summary["failed_stage"] == ("offline_life_trial" if offline == "FAIL" else "live_two_model_trial"), summary
+        assert summary["tracked_files_unchanged"] is True, summary
+        assert memory.read_bytes() == before
+        assert not list(temp_root.glob("aion-owner-acceptance.*"))
+
+    failed_stage(dict(env, AION_API_KEY="synthetic", TEST_LIVE_EXIT="4"), 4, "PASS", "FAIL")
+    failed_stage(dict(env, AION_API_KEY="synthetic", TEST_OFFLINE_EXIT="27",
+                      TEST_LIVE_EXIT="99"), 27, "FAIL", "SKIP")
+    failed_stage(live_without_key_env, 2, "PASS", "FAIL")
+
+    # A real modification outside the isolated sandbox must remain a failure
+    # and must not be represented as a successful primary-integrity check.
+    old = set(report_dir.glob("owner-acceptance-*.json"))
+    changed = run("scripts/owner_acceptance_test.sh", "--local-revision", "--live",
+                  cwd=project, env=dict(env, AION_API_KEY="synthetic",
+                                        TEST_LIVE_EXIT="4", TEST_LIVE_MUTATION=str(memory)))
+    assert changed.returncode != 0, changed.stdout
+    assert "[ACCEPTANCE PASS]" not in changed.stdout
+    summaries = set(report_dir.glob("owner-acceptance-*.json")) - old
+    assert len(summaries) == 1, changed.stdout
+    record = json.loads(summaries.pop().read_text())
+    assert record["result"] == "FAIL" and record["primary_runtime_unchanged"] is False, record
+    assert record["truth_unchanged"] is True, record
+    assert record["stage_exit_code"] == 4, record
+    assert "[STAGE FAIL] primary_integrity_final" in changed.stdout
+    memory.write_bytes(before)
+
+    primary_truth = project / "knowledge" / "truth" / "truth.json"
+    truth_before = primary_truth.read_bytes()
+    old = set(report_dir.glob("owner-acceptance-*.json"))
+    changed_truth = run("scripts/owner_acceptance_test.sh", "--local-revision", "--live",
+                        cwd=project, env=dict(env, AION_API_KEY="synthetic",
+                                              TEST_LIVE_MUTATION=str(primary_truth)))
+    assert changed_truth.returncode == 1, changed_truth.stdout
+    assert "[ACCEPTANCE PASS]" not in changed_truth.stdout
+    new = set(report_dir.glob("owner-acceptance-*.json")) - old
+    assert len(new) == 1, changed_truth.stdout
+    result = json.loads(new.pop().read_text())
+    assert result["result"] == "FAIL" and result["truth_unchanged"] is False
+    assert result["live_two_model_trial"] == "PASS" and result["stage_exit_code"] == 0
+    assert result["tracked_files_unchanged"] is False
+    primary_truth.write_bytes(truth_before)
+    assert all(b"synthetic" not in path.read_bytes()
+               for path in report_dir.glob("owner-acceptance-*"))
+    assert all(path.stat().st_mode & 0o077 == 0 for path in report_dir.glob("owner-acceptance-*"))
     assert not list(temp_root.glob("aion-owner-acceptance.*"))
 
 
