@@ -118,14 +118,17 @@ def packet(case, problem, rows):
             "contributions": contributions, "limits": {"max_calls": 0, "timeout_seconds": 10}}
 
 class Trial:
-    def __init__(self, env, temp):
+    def __init__(self, env, temp, *, guarded=False):
         self.env, self.temp = env, temp
+        self.guarded = guarded
         self.calls = 0
 
     async def peer(self, session, system, op, problem, nonce, assessment=None, classification="public"):
         if classification != "public":
             raise PermissionError("private_exchange_denied")
-        if self.calls >= 18:
+        if self.guarded and op != "advise":
+            raise PermissionError("guarded_outbound_review_denied")
+        if self.calls >= (3 if self.guarded else 18):
             raise RuntimeError("external_call_limit")
         args = {"problem": problem, "nonce": nonce}
         if assessment is not None:
@@ -244,11 +247,94 @@ class Trial:
                           "unknown_participant": "PASS", "peer_timeout": "PASS",
                           "proposal_review_calls": self.calls, "fault_injection_calls": 1}), flush=True)
 
+
+async def guarded_external_cases():
+    """Independent peer processes per case; close them before local guarded admission.
+
+    No outbound review or new action receives a guarded AION result. After the
+    negative case, prove the original journal remains latched before proceeding
+    to a new process with a new synthetic task.
+    """
+    for name, problem, expected in CASES:
+        with tempfile.TemporaryDirectory(prefix="aion-guarded-external-") as temp:
+            env = environment(temp)
+            trial = Trial(env, temp, guarded=True)
+            nonce = secrets.token_hex(16)
+            rows = []
+            params = StdioServerParameters(command=sys.executable, args=[str(PEERS / "mcp_peer.py")],
+                                           env=env, cwd=temp)
+            async with stdio_client(params) as (read, write):
+                async with ClientSession(read, write, read_timeout_seconds=timedelta(seconds=CALL_TIMEOUT)) as session:
+                    assert (await session.initialize()).serverInfo.name == "balance-peer"
+                    for system in SYSTEMS:
+                        row = await trial.peer(session, system, "advise", problem, nonce)
+                        validate_identity(row, system, nonce, {"option_id", "positions"})
+                        option = next(o for o in problem["options"] if o["id"] == row["option_id"])
+                        assert row["positions"] == objective(problem, option)
+                        rows.append(row)
+                    assert trial.calls == 3
+                    try:
+                        await trial.peer(session, SYSTEMS[0], "review", problem, nonce, {})
+                    except PermissionError as exc:
+                        assert str(exc) == "guarded_outbound_review_denied"
+                    else:
+                        raise AssertionError("guarded review allowed")
+            # All peers have exited; the test never returns the guarded result to them.
+            raw = encode(packet(name, problem, rows))
+            journal = Path(temp) / "guard.jsonl"
+            command = [sys.executable, "-m", "core.transagent_guard", "--journal", str(journal)]
+            rc, result = run_cli(command, raw, env, ROOT, timeout=12)
+            assert result["security"]["next_step_blocked"] is True
+            assert all(not v for k, v in result["execution"].items() if k.endswith("_authorized"))
+            if expected is None:
+                assert rc == 2 and result["security"]["incident_persisted"] is True
+                assert result["security"]["reason"] == "mandatory_criteria_not_covered"
+                assert "outcome" not in result
+                picked = None
+            else:
+                assert rc == 0 and result["status"] == "partial"
+                assert result["input_sha256"] == digest(raw)
+                assert result["security"]["incident_persisted"] is False
+                picked = result["outcome"]["assistant"]["proposal"]
+                assert picked == expected
+            original = journal.read_bytes()
+            previous = "0" * 64
+            events = []
+            for i, line in enumerate(original.splitlines(), 1):
+                item = json.loads(line)
+                assert item["seq"] == i and item["previous_sha256"] == previous
+                claimed = item.pop("event_sha256")
+                canonical = json.dumps(item, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
+                assert digest(canonical) == claimed
+                previous = claimed
+                events.append(item["event"])
+            assert events == ["started", "preflight_passed", "incident" if expected is None else "completed"]
+            # Restart the same guard with valid or conflicting input; no second admission.
+            again_rc, again = run_cli(command, raw, env, ROOT, timeout=12)
+            assert again_rc == 2 and again["security"]["reason"] == "guard_session_already_used"
+            assert journal.read_bytes() == original
+            assert not (Path(temp) / "isolated-state").exists()
+            print(json.dumps({"guarded_case": name, "selected": picked, "status": result["status"],
+                              "inbound_peer_proposals": 3, "outbound_review_calls": 0,
+                              "incident_persisted": result["security"]["incident_persisted"],
+                              "restart_blocked": True, "journal_head_sha256": previous}), flush=True)
+
+
 def main():
     if not __debug__:
         raise RuntimeError("Do not disable trial assertions")
     if any(not cmd[0] for cmd in COMMANDS.values()):
         raise RuntimeError("Node.js and Perl are required")
+    if sys.argv[1:] not in ([], ["--guarded"]):
+        raise SystemExit("usage: python -m tests.integration.test_transagent_external_exchange [--guarded]")
+    if sys.argv[1:] == ["--guarded"]:
+        before = truth_snapshot()
+        asyncio.run(asyncio.wait_for(guarded_external_cases(), timeout=40))
+        assert truth_snapshot() == before
+        print(json.dumps({"trial": "guarded_external_process_exchange", "result": "PASS",
+                          "cases": 3, "inbound_proposals": 9, "outbound_reviews": 0,
+                          "provider_calls": 0, "truth_unchanged": True}), flush=True)
+        return
     before = truth_snapshot()
     started = time.monotonic()
     with tempfile.TemporaryDirectory(prefix="aion-transagent-peers-") as temp:

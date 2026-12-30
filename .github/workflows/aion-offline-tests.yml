@@ -115,6 +115,9 @@ jobs:
       - name: Verify isolated transagent advisory contract
         run: python tests/harness/test_transagent_runtime.py
 
+      - name: Verify guarded transagent admission and durable incident stops
+        run: python tests/harness/test_transagent_guard.py
+
       - name: Run crash-safe storage fault injection
         run: python tests/harness/test_crash_safe_storage.py
 

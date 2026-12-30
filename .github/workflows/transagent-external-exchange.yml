@@ -7,6 +7,7 @@ on:
       - 'tests/integration/test_transagent_external_exchange.py'
       - 'tests/integration/transagent_peers/**'
       - 'core/transagent.py'
+      - 'core/transagent_guard.py'
       - '.github/workflows/transagent-external-exchange.yml'
   workflow_dispatch:
 
@@ -35,3 +36,5 @@ jobs:
           perl -MJSON::PP -e 'print "$JSON::PP::VERSION\n"'
       - name: Exercise MCP and JSON peers without credentials
         run: python -m tests.integration.test_transagent_external_exchange
+      - name: Verify guarded reception and fail-closed incident journal
+        run: python -m tests.integration.test_transagent_external_exchange --guarded
