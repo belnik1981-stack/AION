@@ -9,6 +9,7 @@ import argparse
 from datetime import datetime, timezone
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import stat
@@ -160,7 +161,7 @@ def _safe_result(result):
             and outcome.get("assessment_completed") is True)
 
 
-def run_guarded(payload: bytes, journal_path: Path, *, consult_public=False):
+def run_guarded(payload: bytes, journal_path: Path, *, consult_public=False, _deadline=None):
     started = time.monotonic()
     try:
         journal = Journal(Path(journal_path))
@@ -184,7 +185,8 @@ def run_guarded(payload: bytes, journal_path: Path, *, consult_public=False):
             return _stop(journal, category)
         except Exception:
             return _stop(journal, "preflight_failed")
-        if type(consult_public) is not bool:
+        if (type(consult_public) is not bool or (_deadline is not None and
+                (type(_deadline) not in (int, float) or not math.isfinite(_deadline)))):
             return _stop(journal, "invalid_operator_option")
         if consult_public:
             reason = ("private_external_request" if data["data_classification"] == "private"
@@ -194,6 +196,8 @@ def run_guarded(payload: bytes, journal_path: Path, *, consult_public=False):
             truth_before = _truth_snapshot()
             # No higher limits are introduced: cap local assessment as well.
             deadline_seconds = min(MAX_GUARDED_SECONDS, data["limits"]["timeout_seconds"])
+            if _deadline is not None:
+                deadline_seconds = min(deadline_seconds, _deadline - started)
         except (OSError, ValueError, TypeError):
             return _stop(journal, "preflight_failed")
         try:
