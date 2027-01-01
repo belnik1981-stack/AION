@@ -1,0 +1,53 @@
+name: AION offline acceptance
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+    branches: [master]
+    paths:
+      - '.github/workflows/owner-offline-acceptance.yml'
+      - 'scripts/owner_acceptance_test.sh'
+      - 'scripts/cloud_check.sh'
+      - 'scripts/full_life_test.sh'
+  schedule:
+    - cron: '23 5 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: owner-offline-acceptance-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  acceptance:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      AION_EXPECTED_SHA: ${{ github.sha }}
+    steps:
+      - name: Check out the revision under test
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Run AION offline acceptance
+        env:
+          AION_TEST_REPORT_DIR: ${{ runner.temp }}/aion-acceptance-reports
+        run: bash scripts/owner_acceptance_test.sh --offline --local-revision
+
+      - name: Save the acceptance report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: aion-acceptance-${{ github.run_attempt }}-${{ github.sha }}
+          path: ${{ runner.temp }}/aion-acceptance-reports/
+          if-no-files-found: warn
+          retention-days: 14
