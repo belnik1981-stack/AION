@@ -27,7 +27,6 @@ jobs:
     timeout-minutes: 30
     env:
       AION_EXPECTED_SHA: ${{ github.sha }}
-      AION_TEST_REPORT_DIR: ${{ runner.temp }}/aion-acceptance-reports
     steps:
       - name: Check out the revision under test
         uses: actions/checkout@v4
@@ -40,6 +39,8 @@ jobs:
           python-version: '3.12'
 
       - name: Run AION offline acceptance
+        env:
+          AION_TEST_REPORT_DIR: ${{ runner.temp }}/aion-acceptance-reports
         run: bash scripts/owner_acceptance_test.sh --offline --local-revision
 
       - name: Save the acceptance report
@@ -47,6 +48,6 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: aion-acceptance-${{ github.run_attempt }}-${{ github.sha }}
-          path: ${{ env.AION_TEST_REPORT_DIR }}/
+          path: ${{ runner.temp }}/aion-acceptance-reports/
           if-no-files-found: warn
           retention-days: 14
